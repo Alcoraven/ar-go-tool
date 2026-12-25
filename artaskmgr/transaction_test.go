@@ -49,6 +49,100 @@ func TestWriteRetry(t *testing.T) {
 	}
 }
 
+func TestCleanupRetryCause(t *testing.T) {
+	transient := databaseError("写入", io.ErrUnexpectedEOF)
+	permanent := databaseError("核对内容不符", errors.New("不可变字段不匹配"))
+	for _, tc := range []struct {
+		result, cleanup error
+		retry           bool
+	}{
+		{ErrBatchNotStarted, transient, false},
+		{fmt.Errorf("配置: %w", ErrTaskConfigNotFound), transient, false},
+		{ErrTaskStateConflict, transient, false},
+		{permanent, transient, false},
+		{transient, permanent, true},
+		{errNoWrite, transient, true},
+		{errNoWrite, permanent, false},
+	} {
+		err := fmt.Errorf("事务: %w", &transactionCleanupError{tc.result, tc.cleanup})
+		checkError(t, err, tc.result)
+		checkError(t, err, tc.cleanup)
+		if retryable(err) != tc.retry {
+			t.Fatalf("工作=%v，清理=%v，期望重试=%t", tc.result, tc.cleanup, tc.retry)
+		}
+	}
+}
+
+// 清理失败要保留两个原因。原工作已明确拒绝时，不能为此重新尝试写入。
+func TestMySQLRejectedCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		op, failure string
+		want        error
+	}{
+		{"close", "ROLLBACK", ErrBatchNotStarted},
+		{"rebuild", "ROLLBACK", ErrBatchHasRunningTasks},
+		{"config", "UNLOCK TABLES", ErrNoMatchingInstance},
+		{"config", "SET SESSION lock_wait_timeout=", ErrNoMatchingInstance},
+		{"add", "UNLOCK TABLES", ErrCircularDependency},
+		{"save", "SET SESSION lock_wait_timeout=", ErrTaskConfigNotFound},
+	} {
+		tc := tc
+		t.Run(tc.op+"/"+tc.failure, func(t *testing.T) {
+			t.Parallel()
+			r := testRepo(t)
+			pool, err := r.db.DB()
+			checkError(t, err, nil)
+			pool.SetMaxOpenConns(1)
+			log := &testLog{}
+			m := testManager(t, r, 1, taskDefinitions(1, 2), WithLogger(log))
+			checkError(t, m.AddTaskConfig(taskInput(1, TaskDependency{2, 0})), nil)
+			seedBatch(t, r, batchRow{BatchID: "waiting"}, taskRow{TaskID: 1})
+			seedBatch(t, r, batchRow{BatchID: "running", Status: BatchStatusRunning, StartedAt: 1},
+				taskRow{TaskID: 1, Status: TaskStatusRunning, RunInstanceID: 2, StartedAt: 1})
+			seedBatch(t, r, batchRow{BatchID: "other", Status: BatchStatusFailed, FinishedAt: 2},
+				taskRow{TaskID: 1, Status: TaskStatusFailed, InstanceIDs: "3"})
+			var before, after uint64
+			checkError(t, r.db.Raw("SELECT CONNECTION_ID()").Row().Scan(&before), nil)
+			attempts, commits := 0, 0
+			fired := false
+			checkError(t, r.db.Callback().Raw().Before("gorm:raw").Register("test:cleanup", func(tx *gorm.DB) {
+				sql := tx.Statement.SQL.String()
+				if sql == "START TRANSACTION" || strings.HasPrefix(sql, "LOCK TABLES ") {
+					attempts++
+				}
+				if sql == "COMMIT" {
+					commits++
+				}
+				if !fired && strings.HasPrefix(sql, tc.failure) {
+					fired = true
+					tx.AddError(io.ErrUnexpectedEOF)
+				}
+			}), nil)
+			var id string
+			switch tc.op {
+			case "close":
+				err = m.CloseBatch("waiting")
+			case "rebuild":
+				id, err = m.RebuildBatch(RebuildBatchInput{BatchID: "running"})
+			case "config":
+				id, err = m.RebuildBatch(RebuildBatchInput{BatchID: "other"})
+			case "add":
+				err = m.AddTaskConfig(taskInput(2, TaskDependency{1, 0}))
+			case "save":
+				err = m.SaveTaskConfig(taskInput(1), taskInput(2))
+			}
+			checkError(t, err, tc.want)
+			checkError(t, err, ErrDatabase)
+			checkError(t, err, io.ErrUnexpectedEOF)
+			checkError(t, r.db.Raw("SELECT CONNECTION_ID()").Row().Scan(&after), nil)
+			if !fired || attempts != 1 || commits != 0 || id != "" || len(log.info) != 1 ||
+				before == after || pool.Stats().InUse != 0 || countRows(t, r.db, r.batches) != 3 || countRows(t, r.db, r.configs) != 1 {
+				t.Fatal(fired, attempts, commits, id, log.info, before, after)
+			}
+		})
+	}
+}
+
 func TestMySQLTransactionCleanup(t *testing.T) {
 	r := testRepo(t)
 	pool, err := r.db.DB()

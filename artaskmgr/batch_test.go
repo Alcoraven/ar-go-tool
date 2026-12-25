@@ -3,6 +3,7 @@ package artaskmgr
 import (
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -213,4 +214,99 @@ func TestMySQLConfirmPlans(t *testing.T) {
 	verify(false, ErrDatabase)
 	checkError(t, r.db.Exec("DELETE FROM `"+r.tasks+"` WHERE batch_id = ?", "2").Error, nil)
 	verify(false, ErrDatabase)
+	// 只有孤立任务时也不能认定整个创建都没提交。
+	checkError(t, r.db.Exec("DELETE FROM `"+r.batches+"`").Error, nil)
+	verify(false, ErrDatabase)
+}
+
+// 自动建批的两个组共用同一提交。故障只落在确认阶段，包含末页和复查重入。
+func TestMySQLConfirmPlanPages(t *testing.T) {
+	for _, phase := range []string{"progress", "last-mismatch", "duplicate", "second-page-retry", "count-failure"} {
+		phase := phase
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			r := testRepo(t)
+			const size = 1001
+			defs := make([]int64, size)
+			inputs := make([]TaskConfigInput, size)
+			for i := range defs {
+				defs[i] = int64(i + 1)
+				inputs[i] = taskInput(defs[i])
+				inputs[i].Config.GroupID = int64(i / 503)
+			}
+			log := &retryLog{}
+			m := testManager(t, r, 1, taskDefinitions(defs...), WithLogger(log))
+			checkError(t, m.AddTaskConfig(inputs...), nil)
+			peer := peerRepo(t, r)
+			retries := 0
+			var expected []string
+			log.retry = func() {
+				retries++
+				if retries > 1 {
+					return
+				}
+				for _, b := range readRows[batchRow](t, peer.db, r.batches, "id") {
+					expected = append(expected, b.BatchID)
+				}
+				last := peer.db.Table(r.tasks).Where("task_id = ?", size)
+				switch phase {
+				case "progress":
+					checkError(t, last.Updates(map[string]any{"status": TaskStatusRunning, "started_at": 100, "run_instance_id": 2}).Error, nil)
+				case "last-mismatch":
+					checkError(t, last.Update("sort", 200).Error, nil)
+				case "duplicate":
+					// 总数不变，末页重复上一页已有键，同时缺少原末条。
+					checkError(t, last.Update("task_id", size-1).Error, nil)
+				}
+			}
+			commits := injectCommits(t, r.db, loseCommitReply)
+			var pages []int64
+			counts := 0
+			stop := errors.New("统计中断")
+			checkError(t, r.db.Callback().Query().After("gorm:query").Register("test:confirmation_pages", func(q *gorm.DB) {
+				if q.Statement.Table != r.tasks || commits.Load() == 0 || q.Error != nil {
+					return
+				}
+				sql := strings.ToUpper(q.Statement.SQL.String())
+				if strings.Contains(sql, "COUNT(") {
+					counts++
+					if phase == "count-failure" {
+						q.AddError(stop)
+					}
+					return
+				}
+				if counts != retries || !strings.Contains(sql, "ORDER BY") || !strings.Contains(sql, "LIMIT") {
+					t.Error("确认任务未先统计并有序分页", sql)
+				}
+				pages = append(pages, q.RowsAffected)
+				if phase == "second-page-retry" && len(pages) == 2 {
+					q.AddError(io.ErrUnexpectedEOF)
+				}
+			}), nil)
+			ids, err := m.CreateDailyBatch("2026-01-01")
+			want := []int64{500, 500, 1}
+			switch phase {
+			case "count-failure":
+				checkError(t, err, stop)
+				want = nil
+			case "second-page-retry":
+				want = []int64{500, 500, 500, 500, 1}
+			}
+			if phase == "last-mismatch" || phase == "duplicate" || phase == "count-failure" {
+				checkError(t, err, ErrDatabase)
+				if len(ids) != 0 {
+					t.Fatal(ids)
+				}
+			} else {
+				checkError(t, err, nil)
+				if !reflect.DeepEqual(ids, expected) {
+					t.Fatal(ids, expected)
+				}
+			}
+			if len(expected) != 2 || !reflect.DeepEqual(pages, want) || counts != retries || commits.Load() != 1 ||
+				countRows(t, peer.db, r.batches) != 2 || countRows(t, peer.db, r.tasks) != size {
+				t.Fatal(expected, pages, counts, retries, commits.Load())
+			}
+		})
+	}
 }

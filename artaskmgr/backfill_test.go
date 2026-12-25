@@ -87,7 +87,7 @@ func TestMySQLBackfill(t *testing.T) {
 					t.Fatal(rows, aCalls, bCalls)
 				}
 				batches := readRows[batchRow](t, r.db, r.batches, "id")
-				if batches[2].Status != BatchStatusFinished {
+				if batches[2].Status != BatchStatusFailed {
 					t.Fatal(batches)
 				}
 				return

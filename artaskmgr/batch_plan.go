@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// batchPlan 在申请表锁前固定，同一调用的多次尝试共用原始内容。
+// 普通建批在锁外固定计划。重建在锁内生成，提交不明时保留该次计划用于核对。
 type batchPlan struct {
 	batch batchRow
 	tasks []taskRow
@@ -58,13 +58,20 @@ func dailyPlans(s *snapshot, date string, now time.Time, newID func() string) ([
 	return plans, nil
 }
 
+func validateBatchNames(name, creator string) error {
+	if !utf8.ValidString(name) || utf8.RuneCountInString(name) > 255 ||
+		!utf8.ValidString(creator) || utf8.RuneCountInString(creator) > 100 {
+		return fmt.Errorf("%w，批次名称或创建人名称格式或长度无效", ErrInvalidArgument)
+	}
+	return nil
+}
+
 func validateManual(input CreateBatchInput) (batchRow, string, error) {
 	if len(input.Tasks) == 0 {
 		return batchRow{}, "", fmt.Errorf("%w，手动批次任务为空", ErrInvalidArgument)
 	}
-	if !utf8.ValidString(input.Name) || utf8.RuneCountInString(input.Name) > 255 ||
-		!utf8.ValidString(input.CreatorName) || utf8.RuneCountInString(input.CreatorName) > 100 {
-		return batchRow{}, "", fmt.Errorf("%w，批次名称或创建人名称格式或长度无效", ErrInvalidArgument)
+	if err := validateBatchNames(input.Name, input.CreatorName); err != nil {
+		return batchRow{}, "", err
 	}
 	if input.Priority == 0 {
 		input.Priority = 3

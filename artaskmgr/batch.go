@@ -68,7 +68,10 @@ func (m *Manager) createPlans(plans []batchPlan) ([]string, error) {
 	return ids, nil
 }
 
-const taskInsertSize = 200
+const (
+	taskInsertSize = 200
+	batchPageSize  = 500
+)
 
 func (r repository) insertPlans(tx *gorm.DB, plans []batchPlan) error {
 	for _, plan := range plans {
@@ -93,14 +96,14 @@ func (r repository) confirmPlans(tx *gorm.DB, plans []batchPlan, ids []string) (
 	if err != nil {
 		return false, databaseError("核对建批信息", err)
 	}
-	var tasks []taskRow
-	err = tx.Table(r.tasks).
-		Select("batch_id, task_id, task_date, priority, sort, executable_at, instance_ids").
-		Where("batch_id IN ?", ids).Find(&tasks).Error
-	if err != nil {
-		return false, databaseError("核对建批任务", err)
+	tasks := func() *gorm.DB {
+		return tx.Table(r.tasks).Where("batch_id IN ?", ids)
 	}
-	if len(batches) == 0 && len(tasks) == 0 {
+	var count int64
+	if err := tasks().Count(&count).Error; err != nil {
+		return false, databaseError("统计待核对的建批任务", err)
+	}
+	if len(batches) == 0 && count == 0 {
 		return false, nil
 	}
 	if len(batches) != len(plans) {
@@ -108,26 +111,55 @@ func (r repository) confirmPlans(tx *gorm.DB, plans []batchPlan, ids []string) (
 	}
 
 	expectedBatches := make(map[string]batchRow, len(plans))
-	expectedTasks := make(map[taskRow]struct{}, len(tasks))
+	var total int
 	for _, plan := range plans {
 		expectedBatches[plan.batch.BatchID] = plan.batch
-		for _, row := range plan.tasks {
-			expectedTasks[row] = struct{}{}
-		}
+		total += len(plan.tasks)
 	}
 	for _, batch := range batches {
-		if expectedBatches[batch.BatchID] != batch {
+		if expected, ok := expectedBatches[batch.BatchID]; !ok || expected != batch {
 			return false, fmt.Errorf("%w，批次 %s 的创建信息不符", ErrDatabase, batch.BatchID)
 		}
+		delete(expectedBatches, batch.BatchID)
 	}
-	for _, row := range tasks {
-		if _, ok := expectedTasks[row]; !ok {
-			return false, fmt.Errorf("%w，批次 %s 任务 ID=%d 日期=%s 重复或创建信息不符", ErrDatabase, row.BatchID, row.TaskID, row.TaskDate)
+	if count != int64(total) {
+		return false, fmt.Errorf("%w，建批任务共 %d 条，预期 %d 条", ErrDatabase, count, total)
+	}
+
+	// 索引指向原计划，不再复制整批任务。不同组的任务键分别核对。
+	expectedTasks := make(map[string]map[taskKey]*taskRow, len(plans))
+	for _, plan := range plans {
+		group := make(map[taskKey]*taskRow, len(plan.tasks))
+		for i := range plan.tasks {
+			row := &plan.tasks[i]
+			group[taskKey{row.TaskID, row.TaskDate}] = row
 		}
-		delete(expectedTasks, row)
+		expectedTasks[plan.batch.BatchID] = group
 	}
-	if len(expectedTasks) > 0 {
-		return false, fmt.Errorf("%w，原批次缺少 %d 条任务", ErrDatabase, len(expectedTasks))
+
+	// FindInBatches 以自增主键升序翻页。只清除比较副本的主键，保留页末游标。
+	var page []taskRow
+	query := tasks().Select("id, batch_id, task_id, task_date, priority, sort, executable_at, instance_ids")
+	result := query.Limit(total).FindInBatches(&page, batchPageSize, func(_ *gorm.DB, _ int) error {
+		for _, row := range page {
+			group := expectedTasks[row.BatchID]
+			key := taskKey{row.TaskID, row.TaskDate}
+			row.ID = 0
+			if expected := group[key]; expected == nil || *expected != row {
+				return fmt.Errorf("批次 %s 任务 ID=%d 日期=%s 重复或创建信息不符", row.BatchID, row.TaskID, row.TaskDate)
+			}
+			delete(group, key)
+			if len(group) == 0 {
+				delete(expectedTasks, row.BatchID)
+			}
+		}
+		return nil
+	})
+	if result.Error != nil {
+		return false, databaseError("核对建批任务", result.Error)
+	}
+	if result.RowsAffected != count || len(expectedTasks) != 0 {
+		return false, fmt.Errorf("%w，建批任务未完整匹配，已读取 %d/%d 条", ErrDatabase, result.RowsAffected, count)
 	}
 	return true, nil
 }

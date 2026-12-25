@@ -70,7 +70,7 @@ func TestMySQLSettleInterrupt(t *testing.T) {
 	}
 	checkError(t, second.settle(rows[2], taskResult{TaskStatusSuccess, 15, ""}), nil)
 	b = readRows[batchRow](t, r.db, r.batches, "id")[0]
-	if b.Status != BatchStatusFinished || b.StartedAt != 1 || b.FinishedAt != 15 || b.SuccessCount != 2 || b.TaskCount != 5 {
+	if b.Status != BatchStatusFailed || b.StartedAt != 1 || b.FinishedAt != 15 || b.SuccessCount != 2 || b.TaskCount != 5 {
 		t.Fatal(b)
 	}
 }
@@ -97,7 +97,7 @@ func TestMySQLSettleContinue(t *testing.T) {
 			if b.SuccessCount != success || got[success].Status != TaskStatusFailed {
 				t.Fatal(b, got[success])
 			}
-			if success == 99 && (b.Status != BatchStatusFinished || b.FinishedAt != 99) {
+			if success == 99 && (b.Status != BatchStatusFailed || b.FinishedAt != 99) {
 				t.Fatal(b)
 			}
 			if success == 90 && (b.Status != BatchStatusRunning || b.FinishedAt != 0 || !reflect.DeepEqual(got[91:], rows[91:])) {
@@ -178,7 +178,7 @@ func TestMySQLBatchFinishReadRollback(t *testing.T) {
 	got := readRows[taskRow](t, r.db, r.tasks, "id")
 	batch := readRows[batchRow](t, r.db, r.batches, "id")[0]
 	if got[0].Status != TaskStatusFailed || got[0].FinishedAt != 42 || got[1].Status != TaskStatusClosed ||
-		batch.Status != BatchStatusFinished || batch.FinishedAt != 90 || batch.SuccessCount != 0 {
+		batch.Status != BatchStatusFailed || batch.FinishedAt != 90 || batch.SuccessCount != 0 {
 		t.Fatal(got, batch)
 	}
 }
@@ -194,10 +194,12 @@ func TestMySQLBatchFinishOrder(t *testing.T) {
 			now := start
 			clock := WithNowFunc(func() time.Time { return now })
 			tasks := taskDefinitions(1, 2)
+			wantStatus := BatchStatusFinished
 			wantSuccess := 2
 			if failLater {
 				tasks[1].Handler = func(string) error { return errors.New("later failure") }
 				wantSuccess = 1
+				wantStatus = BatchStatusFailed
 			}
 			one := testManager(t, r, 1, tasks, clock)
 			a, b := taskInput(1), taskInput(2)
@@ -238,7 +240,7 @@ func TestMySQLBatchFinishOrder(t *testing.T) {
 			rows := readRows[taskRow](t, r.db, r.tasks, "id")
 			batch := readRows[batchRow](t, r.db, r.batches, "id")[0]
 			if len(rows) != 2 || rows[0].FinishedAt != start.Unix() || rows[1].FinishedAt != now.Unix() ||
-				batch.FinishedAt != now.Unix() || batch.Status != BatchStatusFinished || batch.SuccessCount != wantSuccess {
+				batch.FinishedAt != now.Unix() || batch.Status != wantStatus || batch.SuccessCount != wantSuccess {
 				t.Fatal(rows, batch)
 			}
 		})

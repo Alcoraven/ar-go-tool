@@ -55,8 +55,8 @@ func applicationDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-func TestPublicAPI(t *testing.T) {
-	scheduleDB, db1, db2 := applicationDB(t), applicationDB(t), applicationDB(t)
+func applicationPrefix(t *testing.T, scheduleDB *gorm.DB) string {
+	t.Helper()
 	prefix := fmt.Sprintf("example_%d_", time.Now().UnixNano())
 	t.Cleanup(func() {
 		for _, suffix := range []string{"batch_task", "batch", "task_config"} {
@@ -65,6 +65,12 @@ func TestPublicAPI(t *testing.T) {
 			}
 		}
 	})
+	return prefix
+}
+
+func TestPublicAPI(t *testing.T) {
+	scheduleDB, db1, db2 := applicationDB(t), applicationDB(t), applicationDB(t)
+	prefix := applicationPrefix(t, scheduleDB)
 	var active []string
 	callback := func(date string) { active = append(active, date) }
 	zoneID := 42
@@ -167,11 +173,109 @@ func TestPublicAPI(t *testing.T) {
 	}
 }
 
+func TestPublicBatchStatuses(t *testing.T) {
+	if !reflect.DeepEqual([]atm.BatchStatus{atm.BatchStatusWaiting, atm.BatchStatusRunning,
+		atm.BatchStatusFinished, atm.BatchStatusFailed, atm.BatchStatusClosing, atm.BatchStatusClosed}, []atm.BatchStatus{0, 1, 2, 3, 4, 5}) ||
+		!reflect.DeepEqual([]atm.TaskStatus{atm.TaskStatusWaiting, atm.TaskStatusRunning, atm.TaskStatusSuccess,
+			atm.TaskStatusFailed, atm.TaskStatusClosed}, []atm.TaskStatus{0, 1, 2, 3, 4}) {
+		t.Fatal("批次或任务状态值变更")
+	}
+}
+
+func TestPublicBatchFilters(t *testing.T) {
+	db := applicationDB(t)
+	prefix := applicationPrefix(t, db)
+	m, err := atm.New(db, 1, []atm.Task{{ID: 1, Name: "示例", Handler: func(string) error { return nil }}},
+		atm.WithAutoMigrate(true), atm.WithTablePrefix(prefix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		if err := db.Exec("INSERT INTO "+prefix+"batch (batch_id,name,priority,mode,status,task_count,created_at) VALUES (?,?,3,1,?,1,100)", fmt.Sprint(i), "test", i).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 6; i++ {
+		batches, total, err := m.GetBatchList(atm.BatchQuery{Statuses: []atm.BatchStatus{atm.BatchStatus(i)}})
+		if err != nil || total != 1 || len(batches) != 1 || batches[0].BatchID != fmt.Sprint(i) || int(batches[0].Status) != i {
+			t.Fatal(i, batches, total, err)
+		}
+	}
+	batches, total, err := m.GetBatchList(atm.BatchQuery{Statuses: []atm.BatchStatus{atm.BatchStatusFinished, atm.BatchStatusFailed}})
+	if err != nil || total != 2 || len(batches) != 2 || batches[0].Status != atm.BatchStatusFailed || batches[1].Status != atm.BatchStatusFinished {
+		t.Fatal(batches, total, err)
+	}
+	if err := db.Exec("INSERT INTO " + prefix + "batch_task (batch_id,task_id,task_date,priority,executable_at,instance_ids,run_instance_id,started_at,finished_at,status,detail) VALUES ('5',1,'2026-12-24',3,100,'1',1,101,102,4,'失败详情')").Error; err != nil {
+		t.Fatal(err)
+	}
+	rows, total, err := m.GetBatchTaskList(atm.BatchTaskQuery{BatchIDs: []string{"5"}, Statuses: []atm.TaskStatus{atm.TaskStatusClosed}})
+	if err != nil || total != 1 || len(rows) != 1 || rows[0].Detail != "失败详情" || rows[0].StartedAt != 101 || rows[0].FinishedAt != 102 || rows[0].RunInstanceID != 1 {
+		t.Fatal(rows, total, err)
+	}
+}
+
+func TestPublicManagement(t *testing.T) {
+	db := applicationDB(t)
+	failure := errors.New("计算失败")
+	var calls int
+	tasks := []atm.Task{{ID: 1, Name: "示例", Handler: func(string) error {
+		calls++
+		if calls <= 2 {
+			return failure
+		}
+		return nil
+	}}}
+	m, err := atm.New(db, 1, tasks, atm.WithAutoMigrate(true), atm.WithTablePrefix(applicationPrefix(t, db)), atm.WithLogger(&applicationLog{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AddTaskConfig(atm.TaskConfigInput{Config: atm.TaskConfig{TaskID: 1, Enabled: true, InstanceIDs: []int{1}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		old, err := m.CreateBatch(atm.CreateBatchInput{InstanceIDs: []int{1}, Tasks: []atm.CreateTaskInput{{TaskID: 1, StartDate: "2024-01-01", EndDate: "2024-01-01"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = m.Run(); !errors.Is(err, failure) {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err = m.CloseBatch(old); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			id, err := m.RebuildBatch(atm.RebuildBatchInput{BatchID: old, Name: "重算", CreatorID: 7, CreatorName: "运营"})
+			if err != nil || id == "" || id == old {
+				t.Fatal(id, err)
+			}
+			if err = m.Run(); err != nil {
+				t.Fatal(err)
+			}
+			b, n, err := m.GetBatchList(atm.BatchQuery{BatchIDs: []string{id}})
+			if err != nil || n != 1 || len(b) != 1 || b[0].Status != atm.BatchStatusFinished || b[0].SuccessCount != 1 || calls != 3 {
+				t.Fatal(b, n, calls, err)
+			}
+		}
+		if err = m.CloseBatch(old); !errors.Is(err, atm.ErrBatchClosed) {
+			t.Fatal(err)
+		}
+		items, n, err := m.GetBatchTaskList(atm.BatchTaskQuery{BatchIDs: []string{old}})
+		if err != nil || n != 1 || len(items) != 1 || items[0].Status != atm.TaskStatusClosed || !strings.Contains(items[0].Detail, failure.Error()) {
+			t.Fatal(items, n, err)
+		}
+	}
+}
+
 func TestPublicErrors(t *testing.T) {
 	categories := []error{atm.ErrInvalidArgument, atm.ErrInvalidTask, atm.ErrDuplicateTaskID, atm.ErrTaskNotRegistered,
 		atm.ErrInvalidTaskConfig, atm.ErrCircularDependency, atm.ErrDatabase, atm.ErrTaskExecute, atm.ErrTaskPanic,
 		atm.ErrTaskStateConflict, atm.ErrTaskConfigExists, atm.ErrTaskConfigNotFound, atm.ErrTableLockTimeout,
-		atm.ErrDuplicateBatchTask, atm.ErrNoMatchingInstance}
+		atm.ErrDuplicateBatchTask, atm.ErrNoMatchingInstance, atm.ErrBatchNotFound, atm.ErrBatchNotStarted,
+		atm.ErrBatchFinished, atm.ErrBatchClosing, atm.ErrBatchClosed, atm.ErrBatchHasRunningTasks}
 	seen := make(map[error]bool)
 	for _, category := range categories {
 		if category == nil || seen[category] || !errors.Is(fmt.Errorf("context: %w", category), category) {
@@ -179,7 +283,7 @@ func TestPublicErrors(t *testing.T) {
 		}
 		seen[category] = true
 	}
-	if len(seen) != 15 || !errors.Is(atm.ErrTableLockTimeout, atm.ErrDatabase) {
+	if len(seen) != 21 || !errors.Is(atm.ErrTableLockTimeout, atm.ErrDatabase) {
 		t.Fatal(seen)
 	}
 	if _, err := atm.New(nil, 1, nil); !errors.Is(err, atm.ErrInvalidArgument) {

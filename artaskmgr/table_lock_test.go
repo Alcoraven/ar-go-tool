@@ -24,7 +24,7 @@ func shortReadManager(t *testing.T, r repository, timeout time.Duration) *Manage
 }
 
 func TestMySQLTableLockReadTimeout(t *testing.T) {
-	for _, name := range []string{"manual", "daily", "add", "save"} {
+	for _, name := range []string{"manual", "daily", "add", "save", "rebuild"} {
 		name := name
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -32,8 +32,13 @@ func TestMySQLTableLockReadTimeout(t *testing.T) {
 			admin := testManager(t, r, 1, taskDefinitions(1, 2))
 			checkError(t, admin.AddTaskConfig(taskInput(1)), nil)
 			input := manualInput([]int{1}, "2024-03-01", 1)
-			_, err := admin.CreateBatch(input)
+			old, err := admin.CreateBatch(input)
 			checkError(t, err, nil)
+			if name == "rebuild" {
+				checkError(t, r.db.Table(r.batches).Where("batch_id = ?", old).Updates(map[string]any{"status": BatchStatusRunning, "started_at": 1}).Error, nil)
+			}
+			batches := readRows[batchRow](t, r.db, r.batches, "id")
+			rows := readRows[taskRow](t, r.db, r.tasks, "id")
 			m := shortReadManager(t, r, 3*time.Second)
 			table := r.tasks
 			if name == "add" || name == "save" {
@@ -41,6 +46,9 @@ func TestMySQLTableLockReadTimeout(t *testing.T) {
 			}
 			apply := func() error {
 				switch name {
+				case "rebuild":
+					_, err := m.RebuildBatch(RebuildBatchInput{BatchID: old})
+					return err
 				case "add":
 					return m.AddTaskConfig(taskInput(2))
 				case "save":
@@ -86,7 +94,7 @@ func TestMySQLTableLockReadTimeout(t *testing.T) {
 				}
 			}
 			if !reflect.DeepEqual(before, readRows[configRow](t, r.db, r.configs, "task_id")) ||
-				countRows(t, r.db, r.batches) != 1 || countRows(t, r.db, r.tasks) != 1 {
+				!reflect.DeepEqual(batches, readRows[batchRow](t, r.db, r.batches, "id")) || !reflect.DeepEqual(rows, readRows[taskRow](t, r.db, r.tasks, "id")) {
 				t.Fatal("超时后发生写入")
 			}
 			checkError(t, apply(), nil)

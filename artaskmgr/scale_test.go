@@ -51,20 +51,77 @@ func (m *scaleMetrics) Trace(_ context.Context, start time.Time, details func() 
 	}
 }
 
-func explainSchedule(t *testing.T, r repository) {
+func explainQueries(t *testing.T, r repository, queries ...string) {
 	t.Helper()
 	var plan []struct {
 		Type  string `gorm:"column:type"`
 		Key   string `gorm:"column:key"`
 		Extra string `gorm:"column:Extra"`
 	}
-	for _, query := range []string{
-		"SELECT " + scheduleColumns + " FROM `" + r.tasks + "` WHERE status IN (0,1,3) ORDER BY " + scheduleOrder,
-		"SELECT 1 FROM `" + r.tasks + "` WHERE status IN (0,1,3) AND task_id=1 AND task_date='2026-12-24' LIMIT 1",
-	} {
+	for _, query := range queries {
 		checkError(t, r.db.Raw("EXPLAIN "+query).Scan(&plan).Error, nil)
 		t.Logf("EXPLAIN %s: %+v", query, plan)
 	}
+}
+
+func explainSchedule(t *testing.T, r repository) {
+	t.Helper()
+	explainQueries(t, r,
+		"SELECT "+scheduleColumns+" FROM `"+r.tasks+"` WHERE status IN (0,1,3) ORDER BY "+scheduleOrder,
+		"SELECT 1 FROM `"+r.tasks+"` WHERE status IN (0,1,3) AND task_id=1 AND task_date='2026-12-24' LIMIT 1")
+}
+
+func TestMySQLRebuildScale(t *testing.T) {
+	if os.Getenv("ATM_TEST_SCALE") != "1" {
+		t.Skip("设置 ATM_TEST_SCALE=1 执行规模观测")
+	}
+	r := testRepo(t)
+	const size = 9900
+	const distinct = 550
+	tasks := make([]Task, distinct)
+	inputs := make([]TaskConfigInput, distinct)
+	for i := range tasks {
+		id := int64(i + 1)
+		tasks[i] = Task{ID: id, Name: fmt.Sprint(id), Handler: func(string) error { return nil }}
+		inputs[i] = taskInput(id)
+	}
+	m := testManager(t, r, 3, tasks)
+	checkError(t, m.AddTaskConfig(inputs...), nil)
+	input := CreateBatchInput{InstanceIDs: []int{1, 2}}
+	for _, task := range tasks {
+		input.Tasks = append(input.Tasks, CreateTaskInput{task.ID, "2026-12-01", "2026-12-18"})
+	}
+	id, err := m.CreateBatch(input)
+	checkError(t, err, nil)
+	checkError(t, r.db.Table(r.batches).Where("batch_id = ?", id).Updates(map[string]any{"status": BatchStatusRunning, "started_at": 1}).Error, nil)
+	stats := &scaleMetrics{Interface: logger.Discard}
+	m.repo.db = m.repo.db.Session(&gorm.Session{NewDB: true, Logger: stats})
+	start := time.Now()
+	next, err := m.RebuildBatch(RebuildBatchInput{BatchID: id})
+	elapsed := time.Since(start)
+	checkError(t, err, nil)
+	rows := readRows[taskRow](t, r.db, r.tasks, "id")
+	if len(rows) != size*2 {
+		t.Fatal(len(rows))
+	}
+	for i, row := range rows[:size] {
+		if row.Status != TaskStatusClosed || row.BatchID != id {
+			t.Fatal(row)
+		}
+		dst := rows[i+size]
+		row.Status, row.BatchID, row.ID = TaskStatusWaiting, next, dst.ID
+		if dst != row {
+			t.Fatal(i, row, dst)
+		}
+	}
+	t.Logf("重建 %d 条，任务 ID 数 %d，SQL=%d，锁等待=%s，耗时=%s", size, distinct, stats.statements, stats.lockWait, elapsed)
+	table := "`" + r.tasks + "`"
+	condition := " WHERE batch_id='" + next + "'"
+	explainQueries(t, r,
+		"SELECT 1 FROM "+table+condition+" AND status=1 LIMIT 1",
+		"SELECT COUNT(*) FROM "+table+condition+" AND status IN (0,3,4)",
+		"SELECT id,task_id,task_date,priority,sort,executable_at,instance_ids FROM "+table+condition+" AND status IN (0,3,4) AND id>0 ORDER BY id ASC LIMIT 500",
+		"SELECT MAX(finished_at) FROM "+table+condition+" AND finished_at <> 0")
 }
 
 // 规模观测独立启用，不把机器相关耗时设为业务断言。

@@ -33,9 +33,33 @@ const (
 	confirmOnly
 )
 
+// 事务工作与清理都失败时，调用方可核对两个原因。清理断连不能改变原工作的重试资格。
+type transactionCleanupError struct {
+	result  error
+	cleanup error
+}
+
+func (e *transactionCleanupError) Error() string {
+	return e.result.Error() + "\n" + e.cleanup.Error()
+}
+
+func (e *transactionCleanupError) Unwrap() []error {
+	return []error{e.result, e.cleanup}
+}
+
 func retryable(err error) bool {
-	if !errors.Is(err, ErrDatabase) || errors.Is(err, ErrTableLockTimeout) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, ErrTableLockTimeout) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var failure *transactionCleanupError
+	if errors.As(err, &failure) {
+		err = failure.result
+		if err == errNoWrite {
+			// 只读复查本身成功，只有清理失败，仍按数据库错误处理。
+			err = failure.cleanup
+		}
+	}
+	if !errors.Is(err, ErrDatabase) {
 		return false
 	}
 	var server *mysql.MySQLError
@@ -186,6 +210,10 @@ func (r repository) batchLock() *tableLock {
 	return &tableLock{tables: "`" + r.batches + "` WRITE, `" + r.tasks + "` WRITE"}
 }
 
+func (r repository) rebuildLock() *tableLock {
+	return &tableLock{tables: "`" + r.configs + "` READ, " + r.batchLock().tables}
+}
+
 // 在独占连接上显式控制事务边界。LOCK TABLES 后再 BEGIN 会丢失表锁。
 // 只有明确结束事务、解锁并恢复原参数后，物理连接才可以复用。
 func (r repository) write(lock *tableLock, work func(*gorm.DB) error) error {
@@ -229,7 +257,7 @@ func (r repository) write(lock *tableLock, work func(*gorm.DB) error) error {
 				return fmt.Errorf("%w，%w: %w", ErrDatabase, errCommitUnknown, err)
 			}
 		} else if err := tx.Exec("ROLLBACK").Error; err != nil {
-			return errors.Join(result, databaseError("回滚事务", err))
+			return &transactionCleanupError{result, databaseError("回滚事务", err)}
 		}
 		if lock != nil {
 			if err := settings.unlock(tx); err != nil {
@@ -237,7 +265,7 @@ func (r repository) write(lock *tableLock, work func(*gorm.DB) error) error {
 					// 写入已提交。后续处理只能核对原结果，不能盲目重放。
 					return fmt.Errorf("%w: %w", errCommitUnknown, err)
 				}
-				return errors.Join(result, err)
+				return &transactionCleanupError{result, err}
 			}
 		}
 		reusable = true

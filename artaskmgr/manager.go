@@ -109,35 +109,54 @@ func (m *Manager) recoverRunning() error {
 		return databaseError(fmt.Sprintf("检查实例 %d 遗留占用", m.instanceID), err)
 	}
 	for _, target := range rows {
-		reset := false
+		var action string
+		var closed *batchRow
 		err := retryWrite(m.logger, "恢复占用，"+m.taskContext(target), true, func(mode writeMode) error {
+			var now int64
+			if mode != confirmOnly {
+				now = m.now().Unix()
+			}
 			return r.transaction(func(tx *gorm.DB) error {
-				_, row, err := r.lockTarget(tx, target)
+				batch, row, err := r.lockTarget(tx, target)
 				if err != nil {
 					return err
 				}
 				if row.Status != TaskStatusRunning || row.RunInstanceID != m.instanceID {
-					reset = mode != writeInitial
 					return errNoWrite
 				}
 				if mode == confirmOnly {
 					return errNotCommitted
 				}
+				var changes map[string]any
+				switch batch.Status {
+				case BatchStatusRunning:
+					action = "已重置遗留占用，"
+					changes = map[string]any{"status": TaskStatusWaiting, "run_instance_id": 0, "started_at": 0}
+				case BatchStatusClosing:
+					// 未知业务结果，保留原执行信息，不生成任务结束时间。
+					action = "已关闭遗留占用，"
+					changes = map[string]any{"status": TaskStatusClosed}
+				default:
+					return fmt.Errorf("%w，恢复时批次状态=%d", ErrTaskStateConflict, batch.Status)
+				}
 				result := tx.Table(r.tasks).
 					Where("id = ? AND status = ? AND run_instance_id = ?", row.ID, TaskStatusRunning, m.instanceID).
-					Updates(map[string]any{"status": TaskStatusWaiting, "run_instance_id": 0, "started_at": 0})
+					Updates(changes)
 				if err := checkTaskUpdate(result, "恢复占用", row.ID); err != nil {
 					return err
 				}
-				reset = true
-				return nil
+				if batch.Status == BatchStatusClosing {
+					closed, err = r.advanceBatch(tx, batch, false, now)
+				}
+				return err
 			})
 		})
 		if err != nil {
 			return fmt.Errorf("%s: %w", m.taskContext(target), err)
 		}
-		if reset {
-			m.logger.Info("已重置遗留占用，" + m.taskContext(target))
+		if action != "" {
+			m.logger.Info(action + m.taskContext(target))
+			m.logClosed(closed)
 		}
 	}
 	return nil

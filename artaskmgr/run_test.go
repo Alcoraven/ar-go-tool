@@ -128,7 +128,7 @@ func TestMySQLRunFailureModes(t *testing.T) {
 				if mode == BatchModeContinue {
 					want = 2
 				}
-				if calls != want || readRows[batchRow](t, r.db, r.batches, "id")[0].Status != BatchStatusFinished {
+				if calls != want || readRows[batchRow](t, r.db, r.batches, "id")[0].Status != BatchStatusFailed {
 					t.Fatal(calls)
 				}
 			})

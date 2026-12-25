@@ -73,6 +73,9 @@ func (m *Manager) claim(target taskRow, keys []taskKey) (taskRow, claimResult, e
 				}
 				return errNoWrite
 			}
+			if batch.Status != BatchStatusWaiting && batch.Status != BatchStatusRunning {
+				return errNoWrite
+			}
 			if mode == confirmOnly {
 				return errNotCommitted
 			}

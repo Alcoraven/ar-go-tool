@@ -110,7 +110,11 @@ func TestMySQLRunCommitRecovery(t *testing.T) {
 			}
 			rows := readRows[taskRow](t, r.db, r.tasks, "id")
 			batch := readRows[batchRow](t, r.db, r.batches, "id")[0]
-			if rows[0].RunInstanceID != 1 || rows[0].FinishedAt == 0 || batch.Status != BatchStatusFinished || batch.FinishedAt != rows[0].FinishedAt {
+			wantStatus := BatchStatusFinished
+			if tc.fail {
+				wantStatus = BatchStatusFailed
+			}
+			if rows[0].RunInstanceID != 1 || rows[0].FinishedAt == 0 || batch.Status != wantStatus || batch.FinishedAt != rows[0].FinishedAt {
 				t.Fatal(rows, batch)
 			}
 			if tc.fail {
@@ -140,6 +144,9 @@ func TestMySQLLastCommitCheck(t *testing.T) {
 	if commits.Load() != 4 || len(rows) != 1 || rows[0].BatchID != id {
 		t.Fatal(commits.Load(), rows, id)
 	}
+	// 模拟一次已提交的抢占，任务和所属批次都已启动。
+	checkError(t, r.db.Table(r.batches).Where("batch_id = ?", id).
+		Updates(map[string]any{"status": BatchStatusRunning, "started_at": 18}).Error, nil)
 	checkError(t, r.db.Table(r.tasks).Where("id = ?", rows[0].ID).
 		Updates(map[string]any{"status": TaskStatusRunning, "run_instance_id": 1, "started_at": 18}).Error, nil)
 	peer := peerRepo(t, r)

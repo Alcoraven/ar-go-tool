@@ -14,10 +14,10 @@
 | 调度实例 ID | 同一套调度表中，每个活跃实例使用唯一的正整数 ID。进程和协程都要区分。重启前先确认旧执行者已停止，再用原 ID 调用 `New`。 |
 | 业务可重算 | 任务可能在业务写入后、调度结果保存前中断。项目需保证重算安全，例如按业务日期覆盖写入，给回调等外部副作用做好去重。 |
 
-在 MySQL 5.6 中，可用下列语句抽查当前会话。预期结果为 `REPEATABLE-READ` 和 `1`。
+在 MySQL 5.6 中，可用下列语句抽查当前会话。预期结果为 `REPEATABLE-READ`、`1` 和 `1`。
 
 ```sql
-SELECT @@SESSION.tx_isolation, @@SESSION.autocommit;
+SELECT @@SESSION.tx_isolation, @@SESSION.autocommit, @@SESSION.innodb_table_locks;
 ```
 
 单次查询只能说明这一条连接的状态。应在建池和新连接配置中统一保障上述条件。atm 不会在初始化时逐条检查连接池，也不会替业务方修正不合规的默认设置。
@@ -95,4 +95,81 @@ func InstallDaily(m *atm.Manager) error {
 | `ErrTableLockTimeout` | 查看其他长事务和锁等待，确认后再安排重试。该错误也匹配 `ErrDatabase`，需要区分时先判断它。 |
 | 结果保存失败 | 核对实际业务输出和数据库状态。若未提交，报错中断可能尚未生效，其他实例仍可抢占独立任务。不要据此推断业务方法未执行。 |
 
-**恢复前务必确认原执行者已停止。** 用原 ID 重新初始化会将本实例遗留的执行中记录重置为等待。所有合格实例都能重新抢占并从头执行。成功、失败、关闭的记录不会因初始化自动重跑。
+若关闭、重建或配置写入已被拒绝，随后回滚、解锁或恢复会话又失败，返回的错误会同时匹配原拒绝原因和 `ErrDatabase`。atm 不会因此重新执行已拒绝的请求。调用方应先判断具体的拒绝原因，再决定是否另行发起操作。
+
+**恢复前务必确认原执行者已停止。** 用原实例 ID 调用 `New` 只处理本实例遗留的执行中记录。在执行中批次内，遗留记录重置为等待，所有合格实例都能重新抢占。在关闭中批次内，遗留记录直接关闭，保留实际执行者和开始时间，不伪造结束时间。最后一项占用清除后批次转为已关闭。成功、失败、关闭的任务不会因初始化自动重跑。
+
+## 升级后的批次状态
+
+沿用原有三张表、索引和五种任务状态，无需迁移历史行。旧版本已经保存的状态 2 保留原值，如需核对历史失败，请结合成功数、总数和任务详情。升级后新结算的批次按下表判断。
+
+| 值 | BatchStatus 常量 | 含义 | 允许的操作 |
+| --- | --- | --- | --- |
+| 0 | `BatchStatusWaiting` | 尚未启动 | 可抢占 |
+| 1 | `BatchStatusRunning` | 已启动，仍有等待或执行中任务 | 可抢占、主动关闭。无在跑任务时可重建 |
+| 2 | `BatchStatusFinished` | 正常结束，全部成功 | 查询 |
+| 3 | `BatchStatusFailed` | 异常结束，无等待或执行中任务，未全部成功 | 主动关闭或重建 |
+| 4 | `BatchStatusClosing` | 关闭已生效，等待在跑任务结算 | 查询，不再抢占 |
+| 5 | `BatchStatusClosed` | 已关闭，包括重建后的原批次 | 查询 |
+
+只查正常结束传 `BatchStatusFinished`。合查两类结束时用 `atm.BatchQuery{Statuses: []atm.BatchStatus{atm.BatchStatusFinished, atm.BatchStatusFailed}}`。任务失败仍会阻塞有效直接依赖，其他批次同日同任务的阻塞各自生效。可用 `GetBatchTaskList` 按原批次号查已关闭任务的执行实例、时间及详情。
+
+## 失败批次的处理边界
+
+项目负责报警、排查失败原因、修复代码、部署和重启。重启不会自动重试已保存的失败任务。报错中断会关闭同批等待记录，这些记录随即不再阻塞下游。项目应检查下游是否已经抢占或执行，自行决定是否补算。
+
+### 主动关闭和原子重建的选择
+
+| 业务目的 | 调用方的选择和责任 |
+| --- | --- |
+| 放弃未成功的任务 | 调用 `CloseBatch` 主动关闭原批次。关闭提交后，等待、失败记录立即解除阻塞，已抢占的任务继续执行。批次关闭期间若有实例退出，使用原实例 ID 初始化时会关闭该实例的遗留占用。 |
+| 修复后重算，并保持已有的依赖阻塞 | 直接调用 `RebuildBatch`。不要先关闭原批次。atm 取得锁后如发现任务仍在执行，会拒绝本次操作并保持原状。项目稍后重试，无需暂停所有调度实例。 |
+| 分别关闭和另行建批 | 两次调用之间下游可能被抢占，项目需自行协调这个间隔内的调度。已关闭的批次不能再次作为原批次调用“关闭并重建”。 |
+
+“关闭并重建”由 atm 保证原批次关闭和新批次创建同时提交，原有的有效依赖不会在切换时短暂失效。它不会撤销此前已取得的执行权，也不会自动补算已执行的下游任务。
+
+### 两种操作的调用示例
+
+以下函数分别供业务方选择，不能对同一原批次先调用 `Abandon` 再调用 `Recalculate`。
+
+```go
+package jobs
+
+import (
+	"errors"
+	"fmt"
+
+	atm "github.com/alcoraven/ar-go-tool/artaskmgr"
+)
+
+func Abandon(m *atm.Manager, oldID string) error {
+	if err := m.CloseBatch(oldID); err != nil {
+		return fmt.Errorf("放弃批次 %s 失败: %w", oldID, err)
+	}
+	// 可能仍有在跑任务，用 GetBatchList 查询关闭进度。
+	return nil
+}
+
+func Recalculate(m *atm.Manager, oldID string) (string, error) {
+	id, err := m.RebuildBatch(atm.RebuildBatchInput{
+		BatchID: oldID, CreatorID: 1001, CreatorName: "管理员",
+	})
+	switch {
+	case errors.Is(err, atm.ErrBatchHasRunningTasks):
+		return "", fmt.Errorf("还有任务在执行，稍后重新检查: %w", err)
+	case errors.Is(err, atm.ErrTableLockTimeout):
+		return "", fmt.Errorf("检查调度库锁等待: %w", err)
+	case errors.Is(err, atm.ErrDatabase):
+		return "", fmt.Errorf("先按错误中的新旧批次号核对提交结果: %w", err)
+	default:
+		return id, err
+	}
+}
+```
+
+- 两个方法都接收一个原批次号，独立于 `Run` 和 `Refresh` 的忙时跳过机制。用 `errors.Is` 区分不存在、未启动、正常结束、关闭中、已关闭，对应 `ErrBatchNotFound`、`ErrBatchNotStarted`、`ErrBatchFinished`、`ErrBatchClosing`、`ErrBatchClosed`。独立重复调用按当时状态返回错误。
+- 关闭不等待业务结束。关闭中成功的任务计入成功数量，失败或 panic 的任务存为关闭并保留详情，`Run` 仍返回 `ErrTaskExecute` 或 `ErrTaskPanic`。即使在跑任务全部成功，最终也为已关闭。异常结束批次关闭后保留原结束时间。
+- 主动关闭成功只记一条成功日志。明确收到提交成功回执时，`关闭任务数` 表示本次实际从等待或失败转为关闭的数量，可以为 0。仅通过复查确认批次已进入关闭中或已关闭时，日志只含原批次 ID、剩余执行中数量与当前批次状态。缺少数量字段时不能按 0 统计。
+- 重建接受自动或手动批次。只把原等待、失败和已关闭项逐条复制到一个新批次，不补日期、不复制成功项。新名称为空时使用 `重建批次_{新批次号}`。新批次继承优先级和模式，新任务保留原日期、可执行时间、排序、优先级和完整实例范围，清空执行记录。新名称和创建人名称须为有效 UTF-8，分别至多 255 和 100 个字符。
+- 重建只校验待复制项。缺失或禁用配置、未注册、实例无交集、实例配置无效分别匹配 `ErrTaskConfigNotFound`、`ErrTaskNotRegistered`、`ErrNoMatchingInstance`、`ErrInvalidTaskConfig`，任一不合格整批拒绝。原范围 `[1,2]` 与现配置 `[2,3]` 有交集时仍保存 `[1,2]`，刷新后只有实例 2 可执行。重建不刷新运行快照。
+- 单次重建会同时锁定配置和两张运行表，其他调度读写可能等待。单次表锁申请共用约 10 秒预算。内部重试沿用同一新号，最终失败返回空串和错误。若提交结果不明，先按错误上下文核实新旧记录，再决定后续操作。

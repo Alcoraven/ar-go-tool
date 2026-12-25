@@ -222,7 +222,7 @@ func TestMySQLInterruptInterleaving(t *testing.T) {
 			checkError(t, awaitTest(t, second), nil)
 			got := readRows[taskRow](t, r.db, r.tasks, "id")
 			batch := readRows[batchRow](t, r.db, r.batches, "id")[0]
-			if batch.Status != BatchStatusFinished || got[0] != middle[0] || got[2] != middle[2] {
+			if batch.Status != BatchStatusFailed || got[0] != middle[0] || got[2] != middle[2] {
 				t.Fatal(got, batch)
 			}
 			if claimFirst {

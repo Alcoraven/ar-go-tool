@@ -85,6 +85,14 @@ type CreateBatchInput struct {
 	Tasks       []CreateTaskInput
 }
 
+// RebuildBatchInput 指定原批次和新批次的创建信息。Name 为空时自动命名。
+type RebuildBatchInput struct {
+	BatchID     string
+	Name        string
+	CreatorID   int64
+	CreatorName string
+}
+
 // Batch 为一次创建产生的批次，时间字段以 Unix 秒表示。
 type Batch struct {
 	ID           uint64
@@ -166,7 +174,10 @@ const (
 const (
 	BatchStatusWaiting BatchStatus = iota
 	BatchStatusRunning
-	BatchStatusFinished
+	BatchStatusFinished // 正常结束，全部成功。
+	BatchStatusFailed   // 异常结束，无等待、执行中任务且未全部成功。
+	BatchStatusClosing  // 已停止新抢占，仍有任务执行中。
+	BatchStatusClosed   // 主动关闭完成，或已重建的原批次。
 )
 
 const (

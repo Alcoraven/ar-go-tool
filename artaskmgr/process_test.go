@@ -21,11 +21,20 @@ func TestMySQLCrossProcess(t *testing.T) {
 		return
 	}
 
+	for _, rebuild := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rebuild=%t", rebuild), func(t *testing.T) { crossProcess(t, rebuild) })
+	}
+}
+
+func crossProcess(t *testing.T, rebuild bool) {
 	r := testRepo(t)
 	m := testManager(t, r, 3, taskDefinitions(1))
 	checkError(t, m.AddTaskConfig(taskInput(1)), nil)
-	_, err := m.CreateBatch(manualInput([]int{1, 2}, "2024-01-01", 1))
+	old, err := m.CreateBatch(manualInput([]int{1, 2}, "2024-01-01", 1))
 	checkError(t, err, nil)
+	if rebuild {
+		checkError(t, r.db.Table(r.batches).Where("batch_id = ?", old).Updates(map[string]any{"status": BatchStatusRunning, "started_at": 1}).Error, nil)
+	}
 	executable, err := os.Executable()
 	checkError(t, err, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
@@ -57,6 +66,12 @@ func TestMySQLCrossProcess(t *testing.T) {
 			t.Fatalf("子进程未就绪: %q %v %s", line, err, child.stderr.String())
 		}
 	}
+	var next string
+	if rebuild {
+		// 两个进程已经读到同一旧候选，重建提交后才放行抢占。
+		next, err = m.RebuildBatch(RebuildBatchInput{BatchID: old})
+		checkError(t, err, nil)
+	}
 	for _, child := range children {
 		_, err := fmt.Fprintln(child.input, "claim")
 		checkError(t, err, nil)
@@ -77,6 +92,14 @@ func TestMySQLCrossProcess(t *testing.T) {
 	}
 	rows := readRows[taskRow](t, r.db, r.tasks, "id")
 	batch := readRows[batchRow](t, r.db, r.batches, "id")[0]
+	if rebuild {
+		if len(rows) != 2 || len(calls) != 0 || batch.Status != BatchStatusClosed || rows[0].Status != TaskStatusClosed ||
+			rows[1].BatchID != next || rows[1].Status != TaskStatusWaiting {
+			t.Fatal(rows, calls, batch)
+		}
+		t.Logf("双进程旧候选均失效，旧批次=%s 新批次=%s 调用=%v", old, next, calls)
+		return
+	}
 	if len(rows) != 1 || len(calls) != 1 || rows[0].Status != TaskStatusSuccess || batch.SuccessCount != 1 || batch.Status != BatchStatusFinished {
 		t.Fatal(rows, calls, batch)
 	}

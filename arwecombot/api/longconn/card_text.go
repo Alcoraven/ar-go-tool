@@ -1,4 +1,4 @@
-package wecombot
+package longconn
 
 import (
 	"encoding/json"

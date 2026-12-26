@@ -1,6 +1,4 @@
-// Package wecombot handles one authenticated WeCom bot connection.
-// The caller owns reconnection and business dispatch.
-package wecombot
+package longconn
 
 import (
 	"encoding/json"

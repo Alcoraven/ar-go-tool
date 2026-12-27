@@ -2,8 +2,7 @@ package longconn
 
 import (
 	"context"
-	"errors"
- "strings"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -19,27 +18,6 @@ func markdownBody(content string) map[string]any {
 	}
 }
 
-// SendMarkdown sends to one chat with a fresh req_id. A nil error or APIError
-// is a definitive ACK. ErrUnconfirmed marks all failures after starting a write.
-func (c *Client) SendMarkdown(ctx context.Context, kind ChatType, id, content string) error {
-	if (kind != SingleChat && kind != GroupChat) || !ValidChatID(id) || !ValidMarkdown(content) {
-		return errors.New("wecombot: invalid markdown push")
-	}
-	body := markdownBody(content)
-	body["chat_type"] = kind
-	body["chatid"] = id
-	return c.request(ctx, "aibot_send_msg", newID(), body)
-}
-
-// Reply sends one complete Markdown response using the inbound req_id.
-// Never retry automatically after a timeout: the server may have accepted the reply.
-func (c *Client) Reply(ctx context.Context, reqID, markdown string) error {
-	if reqID == "" || !ValidMarkdown(markdown) {
-		return errors.New("wecombot: invalid reply")
-	}
-	return c.request(ctx, "aibot_respond_msg", reqID, markdownBody(markdown))
-}
-
 // Escape inline Markdown, block markers, table separators and WeCom tags.
 // Preserve literal template markup, including formatting around a placeholder.
 var plainText = strings.NewReplacer(
@@ -50,4 +28,25 @@ var plainText = strings.NewReplacer(
 )
 
 // EscapeMarkdown quotes a literal text value while preserving line breaks.
-func EscapeMarkdown(text string) string{return plainText.Replace(text)}
+func EscapeMarkdown(text string) string { return plainText.Replace(text) }
+
+// SendMarkdown 按输入顺序返回结果，不自动拆分或转义。
+func (c *Client) SendMarkdown(ctx context.Context, targets []ChatTarget, content string) ([]SendResult, error) {
+	if !ValidMarkdown(content) {
+		return nil, ErrInvalidArgument
+	}
+	return c.batch(ctx, targets, func() (map[string]any, string) { return markdownBody(content), "" })
+}
+
+// ReplyMarkdown 沿用原回调 ReqID，已确认后可以再次回复。
+func (c *Client) ReplyMarkdown(ctx context.Context, msg Message, content string) SendResult {
+	result, until := c.prepareReply(ctx, msg)
+	if result.Err != nil {
+		return result
+	}
+	if !ValidMarkdown(content) {
+		result.Err = ErrInvalidArgument
+		return result
+	}
+	return c.reply(ctx, result, until, markdownBody(content))
+}

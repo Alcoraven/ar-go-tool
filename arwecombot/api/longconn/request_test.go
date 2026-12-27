@@ -2,145 +2,152 @@ package longconn
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net"
-	"strings"
 	"testing"
 	"time"
 )
 
-func TestSendMarkdownAndReply(t *testing.T) {
-	c, p := connected(t, time.Hour)
+type fakeSocket struct {
+	socket
+	before func() error
+	write  func(frame) error
+	t      *testing.T
+}
+
+func (w *fakeSocket) SetWriteDeadline(time.Time) error {
+	if w.before != nil {
+		return w.before()
+	}
+	return nil
+}
+func (w *fakeSocket) WriteMessage(_ int, b []byte) error { return w.write(decode[frame](w.t, b)) }
+func (w *fakeSocket) Close() error                       { return nil }
+func replyACK(s *session, id string, code int) {
+	s.accept(frame{Headers: headers{id}, ErrCode: &code, ErrMsg: "rejected"})
+}
+func mustIs(t *testing.T, err error, targets ...error) {
+	t.Helper()
+	for _, target := range targets {
+		if !errors.Is(err, target) {
+			t.Fatalf("got %v want %v", err, target)
+		}
+	}
+}
+
+func TestRequestMatching(t *testing.T) {
+	writes := make(chan string, 10)
+	w := &fakeSocket{t: t, write: func(f frame) error { writes <- f.Headers.ReqID; return nil }}
+	s := newSession(1, w, defaults())
+	defer s.stop(ErrClosed)
 	ctx := context.Background()
-	const id = "CaseSensitive+=="
-	const content = "**告警**\n详情 <1>"
-	result := make(chan error, 1)
-	go func() { result <- c.SendMarkdown(ctx, SingleChat, id, content) }()
-	user := read(t, p, "aibot_send_msg")
-	groupResult := make(chan error, 1)
-	go func() { groupResult <- c.SendMarkdown(ctx, GroupChat, id, content) }()
-	group := read(t, p, "aibot_send_msg")
-	replyResult := make(chan error, 1)
-	go func() { replyResult <- c.Reply(ctx, "inbound", content) }()
-	reply := read(t, p, "aibot_respond_msg")
-
-	if reply.Headers.ReqID != "inbound" || user.Headers.ReqID == group.Headers.ReqID ||
-		user.Headers.ReqID == "inbound" || group.Headers.ReqID == "inbound" {
-		t.Fatal("push reused an existing request ID or reply lost its callback ID")
+	send := func(id string) <-chan outcome {
+		return async(func() outcome { return s.send(ctx, request{id: id, reusable: true}) })
 	}
-	for i, f := range []frame{user, group, reply} {
-		var b struct {
-			ID   string   `json:"chatid"`
-			Kind ChatType `json:"chat_type"`
-			Type string   `json:"msgtype"`
-			Text struct {
-				Content string `json:"content"`
-			} `json:"markdown"`
-		}
-		if err := json.Unmarshal(f.Body, &b); err != nil || b.Type != "markdown" || b.Text.Content != content {
-			t.Fatalf("bad markdown body %s", f.Body)
-		}
-		if i < 2 && (b.ID != id || b.Kind != ChatType(i+1)) || i == 2 && (b.ID != "" || b.Kind != 0) {
-			t.Fatalf("bad target %s", f.Body)
-		}
+	a := send("A")
+	if take(t, writes) != "A" {
+		t.Fatal("bad ID")
 	}
-	write(t, p, frame{Headers: group.Headers}) // absent errcode
-	confirm(t, p, reply.Headers.ReqID, 0)
-	confirm(t, p, group.Headers.ReqID, 846607)
-	confirm(t, p, user.Headers.ReqID, 0)
-	if err := recv(t, result); err != nil {
-		t.Fatal(err)
+	again := send("A")
+	b := send("B")
+	if take(t, writes) != "B" {
+		t.Fatal("duplicate wrote before ACK")
 	}
+	replyACK(s, "B", 7)
 	var api *APIError
-	if err := recv(t, groupResult); !errors.As(err, &api) || api.Code != 846607 || errors.Is(err, ErrUnconfirmed) {
-		t.Fatalf("wrong group result: %v", err)
+	if !errors.As(take(t, b).err, &api) || api.Code != 7 || api.Msg != "rejected" {
+		t.Fatal(api)
 	}
-	if err := recv(t, replyResult); err != nil {
-		t.Fatal(err)
+	replyACK(s, "A", 0)
+	check(t, take(t, a).err)
+	if take(t, writes) != "A" {
+		t.Fatal("reuse failed")
+	}
+	replyACK(s, "A", 0)
+	s.stop(ErrClosed)
+	check(t, take(t, again).err)
+	if len(s.pending) != 0 {
+		t.Fatal("pending not empty")
 	}
 }
 
-func TestSendMarkdownBeforeWrite(t *testing.T) {
-	c, p := connected(t, time.Hour)
-	maxBody := strings.Repeat("中", 6826) + "ab" // exactly 20480 bytes
-	for _, tc := range []struct {
-		kind        ChatType
-		id, content string
-	}{
-		{0, "u", "x"}, {3, "u", "x"}, {SingleChat, " ", "x"}, {GroupChat, "\xff", "x"},
-		{SingleChat, "u", ""}, {GroupChat, "g", "\xff"}, {SingleChat, "u", maxBody + "a"},
-	} {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		err := c.SendMarkdown(ctx, tc.kind, tc.id, tc.content)
+func TestRequestUnconfirmed(t *testing.T) {
+	for _, code := range []int{0, 400} {
+		writes := make(chan struct{}, 1)
+		w := &fakeSocket{t: t, write: func(f frame) error { writes <- struct{}{}; return nil }}
+		s := newSession(1, w, defaults())
+		seen := make(chan outcome, 2)
+		r := request{id: "r", reusable: true, ackTimeout: 10 * time.Millisecond, observe: func(o outcome) { seen <- o }}
+		ctx := context.Background()
+		got := s.send(ctx, r)
+		take(t, writes)
+		mustIs(t, got.err, ErrACKTimeout, ErrUnconfirmed)
+		if !take(t, seen).pending {
+			t.Fatal("no pending")
+		}
+		mustIs(t, s.send(ctx, r).err, ErrRequestPending)
+		replyACK(s, "r", code)
+		o := take(t, seen)
+		if (o.err == nil) != (code == 0) || o.pending || s.isPending("r") || len(writes) != 0 {
+			t.Fatal(o)
+		}
+		mustIs(t, got.err, ErrACKTimeout, ErrUnconfirmed)
+		r.ackTimeout = time.Second
+		op, cancel := context.WithCancel(ctx)
+		ch := async(func() outcome { return s.send(op, r) })
+		take(t, writes)
 		cancel()
-		if err == nil || errors.Is(err, ErrUnconfirmed) {
-			t.Fatalf("invalid push was not rejected locally: %v", err)
+		mustIs(t, take(t, ch).err, ErrUnconfirmed, context.Canceled)
+		mustIs(t, s.send(ctx, r).err, ErrRequestPending)
+		s.stop(ErrClosed)
+		if len(s.pending) != 0 {
+			t.Fatal("leak")
 		}
 	}
+}
 
-	c.writeGate <- struct{}{}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
-	err := c.SendMarkdown(ctx, GroupChat, "queued", "not written")
-	cancel()
-	<-c.writeGate
-	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUnconfirmed) {
-		t.Fatalf("waiting for writer: %v", err)
+func TestWriteBoundaries(t *testing.T) {
+	ctx := context.Background()
+	r := request{id: "fast", ackTimeout: time.Millisecond}
+	w := &fakeSocket{t: t}
+	s := newSession(1, w, defaults())
+	w.write = func(f frame) error { replyACK(s, "fast", 0); s.stop(errDisconnected); return errDisconnected }
+	check(t, s.send(ctx, r).err)
+	for _, before := range []bool{true, false} {
+		w = &fakeSocket{t: t, write: func(frame) error { return errDisconnected }}
+		if before {
+			w.before = func() error { return errDisconnected }
+		}
+		s = newSession(2, w, defaults())
+		err := s.send(ctx, r).err
+		mustIs(t, err, errDisconnected)
+		if errors.Is(err, ErrUnconfirmed) == before {
+			t.Fatal(err)
+		}
 	}
-	result := make(chan error, 1)
-	go func() { result <- c.SendMarkdown(context.Background(), SingleChat, "u", maxBody) }()
-	f := read(t, p, "aibot_send_msg")
-	if !strings.Contains(string(f.Body), maxBody) {
-		t.Fatal("invalid or expired request wrote a frame before the valid one")
-	}
-	confirm(t, p, f.Headers.ReqID, 0)
-	if err := recv(t, result); err != nil {
-		t.Fatal(err)
+	w = &fakeSocket{t: t}
+	s = newSession(3, w, defaults())
+	defer s.stop(ErrClosed)
+	op, cancel := context.WithCancel(ctx)
+	w.before = func() error { cancel(); return nil }
+	mustIs(t, s.send(op, r).err, context.Canceled)
+	if len(s.pending) > 0 {
+		t.Fatal("reservation leak")
 	}
 }
 
-func TestSendMarkdownUnconfirmed(t *testing.T) {
-	c, p := connected(t, time.Hour)
-	result := make(chan error, 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { result <- c.SendMarkdown(ctx, GroupChat, "g", "first") }()
-	first := read(t, p, "aibot_send_msg")
-	cancel()
-	if err := recv(t, result); !errors.Is(err, ErrUnconfirmed) || !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled after write: %v", err)
-	}
-	go func() { result <- c.SendMarkdown(context.Background(), GroupChat, "g", "next") }()
-	next := read(t, p, "aibot_send_msg")
-	if next.Headers.ReqID == first.Headers.ReqID {
-		t.Fatal("push reused a canceled request ID")
-	}
-	confirm(t, p, first.Headers.ReqID, 0) // late ACK cannot settle the next push
-	c.stop(&APIError{Code: 846609})       // e.g. heartbeat rejected
-	var api *APIError
-	if err := recv(t, result); !errors.Is(err, ErrUnconfirmed) || errors.As(err, &api) {
-		t.Fatalf("lost connection after write: %v", err)
-	}
-	if err := c.SendMarkdown(context.Background(), SingleChat, "u", "x"); !errors.Is(err, ErrClosed) ||
-		errors.Is(err, ErrUnconfirmed) || errors.As(err, &api) {
-		t.Fatalf("closed before write: %v", err)
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.pending) != 0 {
-		t.Fatal("outstanding pushes leaked")
-	}
-}
-
-func TestSendMarkdownTransportWriteFailure(t *testing.T) {
-	c, _ := connected(t, time.Hour)
-	// Keep the reader alive but make WriteJSON fail at the transport boundary.
-	if err := c.conn.NetConn().(*net.TCPConn).CloseWrite(); err != nil {
-		t.Fatal(err)
-	}
-	err := c.SendMarkdown(context.Background(), GroupChat, "group", "content")
-	if !errors.Is(err, ErrUnconfirmed) {
-		t.Fatalf("transport write failed but delivery was treated as certain: %v", err)
-	}
-	recv(t, c.Done())
+func TestWriteAndACKHaveSeparateDeadlines(t *testing.T) {
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	w := &fakeSocket{t: t, write: func(frame) error { started <- struct{}{}; <-release; return nil }}
+	s := newSession(1, w, defaults())
+	defer s.stop(ErrClosed)
+	ch := async(func() outcome {
+		return s.send(context.Background(), request{id: "x", ackTimeout: 100 * time.Millisecond})
+	})
+	take(t, started)
+	<-time.After(120 * time.Millisecond)
+	close(release)
+	s.write <- struct{}{}
+	replyACK(s, "x", 0)
+	<-s.write
+	check(t, take(t, ch).err)
 }

@@ -2,276 +2,118 @@ package longconn
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"net/url"
-	"regexp"
-	"strconv"
-	"strings"
-	"unicode"
-	"unicode/utf8"
+	"time"
+
+	"github.com/alcoraven/ar-go-tool/arwecombot/api/longconn/internal/card"
 )
 
-// TemplateCard is a WeCom protocol card. Each concrete card supplies its
-// own card_type. Callers provide the content and any task ID.
-type TemplateCard interface {
-	Validate() error
-	HasTaskID() bool
-	cardType() string
-}
+// 模板卡片及组件均通过主包使用。构造具体卡片后传指针，TaskID 由包管理。
+type (
+	TemplateCard            = card.TemplateCard
+	CardSource              = card.CardSource
+	CardTitle               = card.CardTitle
+	CardAction              = card.CardAction
+	CardQuoteArea           = card.CardQuoteArea
+	CardHorizontalContent   = card.CardHorizontalContent
+	CardJumpAction          = card.CardJumpAction
+	CardActionMenu          = card.CardActionMenu
+	CardMenuItem            = card.CardMenuItem
+	CardImage               = card.CardImage
+	CardImageTextArea       = card.CardImageTextArea
+	CardButton              = card.CardButton
+	CardSelectionItem       = card.CardSelectionItem
+	CardOption              = card.CardOption
+	CardCheckbox            = card.CardCheckbox
+	CardCheckboxOption      = card.CardCheckboxOption
+	CardSubmitButton        = card.CardSubmitButton
+	TextNoticeCard          = card.TextNoticeCard
+	NewsNoticeCard          = card.NewsNoticeCard
+	ButtonInteractionCard   = card.ButtonInteractionCard
+	VoteInteractionCard     = card.VoteInteractionCard
+	MultipleInteractionCard = card.MultipleInteractionCard
+)
 
-type CardSource struct {
-	IconURL   string `json:"icon_url,omitempty"`
-	Desc      string `json:"desc,omitempty"`
-	DescColor int    `json:"desc_color,omitempty"` // 0 gray, 1 black, 2 red, 3 green
-}
-
-type CardTitle struct {
-	Title string `json:"title,omitempty"`
-	Desc  string `json:"desc,omitempty"`
-}
-
-// CardAction is the destination of a card or a quote area.
-type CardAction struct {
-	Type     int    `json:"type"` // 0 none, 1 URL, 2 mini program
-	URL      string `json:"url,omitempty"`
-	AppID    string `json:"appid,omitempty"`
-	PagePath string `json:"pagepath,omitempty"`
-}
-
-type CardQuoteArea struct {
-	CardAction
-	Title     string `json:"title,omitempty"`
-	QuoteText string `json:"quote_text,omitempty"`
-}
-
-type CardHorizontalContent struct {
-	Type    int    `json:"type,omitempty"` // 0 text, 1 URL, 3 member profile
-	KeyName string `json:"keyname"`
-	Value   string `json:"value,omitempty"`
-	URL     string `json:"url,omitempty"`
-	UserID  string `json:"userid,omitempty"`
-}
-
-type CardJumpAction struct {
-	Type     int    `json:"type,omitempty"` // 0 text, 1 URL, 2 mini program, 3 question
-	Title    string `json:"title"`
-	URL      string `json:"url,omitempty"`
-	AppID    string `json:"appid,omitempty"`
-	PagePath string `json:"pagepath,omitempty"`
-	Question string `json:"question,omitempty"`
-}
-
-// SendTemplateCard pushes one card to one chat. As with SendMarkdown, a
-// write without a definitive ACK returns an error matching ErrUnconfirmed.
-func (c *Client) SendTemplateCard(ctx context.Context, kind ChatType, id string, card TemplateCard) error {
-	if (kind != SingleChat && kind != GroupChat) || !ValidChatID(id) {
-		return errors.New("wecombot: invalid card target")
-	}
-	body, err := templateCardBody(card)
+// ParseTemplateCard 只接收 template_card 内层 JSON。忽略外部 task_id，严格校验其余字段。
+func ParseTemplateCard(data []byte) (TemplateCard, error) {
+	parsed, err := card.Parse(data)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
-	body["chat_type"] = kind
-	body["chatid"] = id
-	return c.request(ctx, "aibot_send_msg", newID(), body)
+	return parsed, nil
 }
 
-// ReplyTemplateCard replies once using the original message's req_id.
-func (c *Client) ReplyTemplateCard(ctx context.Context, reqID string, card TemplateCard) error {
-	if !validCardText(reqID) {
-		return errors.New("wecombot: invalid card reply ID")
-	}
-	body, err := templateCardBody(card)
+func ValidCardURL(raw string) bool { return card.ValidCardURL(raw) }
+
+func prepareCard(v TemplateCard) (buildMessage, error) {
+	p, err := card.Prepare(v)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
-	return c.request(ctx, "aibot_respond_msg", reqID, body)
+	return func() (map[string]any, string) {
+		var id string
+		if p.Interactive {
+			id = newID()
+		}
+		return map[string]any{"msgtype": "template_card", "template_card": p.Render(id)}, id
+	}, nil
 }
 
-func templateCardBody(card TemplateCard) (map[string]any, error) {
-	if card == nil {
-		return nil, errors.New("wecombot: missing template card")
-	}
-	if err := card.Validate(); err != nil {
+// SendTemplateCard 对每个交互目标独立生成 TaskID，重复目标也不合并。
+func (c *Client) SendTemplateCard(ctx context.Context, targets []ChatTarget, v TemplateCard) ([]SendResult, error) {
+	build, err := prepareCard(v)
+	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"msgtype": "template_card", "template_card": card}, nil
+	return c.batch(ctx, targets, build)
 }
 
-func validCardText(s string) bool {
-	return strings.TrimSpace(s) != "" && utf8.ValidString(s)
+func (c *Client) ReplyTemplateCard(ctx context.Context, msg Message, v TemplateCard) SendResult {
+	r, until := c.prepareReply(ctx, msg)
+	if r.Err != nil {
+		return r
+	}
+	build, err := prepareCard(v)
+	if err != nil {
+		r.Err = err
+		return r
+	}
+	body, id := build()
+	r.TaskID = id
+	return c.reply(ctx, r, until, body)
 }
 
-// ValidCardURL checks both rendered template links and directly supplied card links.
-func ValidCardURL(raw string) bool {
-	if !utf8.ValidString(raw) || strings.Contains(raw, "\\") || strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
-		return false
+// UpdateTemplateCard 须在首次收到该 MsgID 后五秒内开始写入。补投、排队或重连不续期。
+// 已写入的更新继续等待应答。群聊省略 userIDs 会更新所有成员。
+func (c *Client) UpdateTemplateCard(ctx context.Context, event *TemplateCardEvent, v TemplateCard, userIDs ...string) SendResult {
+	if event == nil {
+		return SendResult{Err: ErrInvalidArgument}
 	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
-		return false
+	r := SendResult{Target: ChatTarget{event.ChatType, event.ChatID}, ReqID: event.ReqID, TaskID: event.TaskID}
+	until := event.ReceivedAt.Add(5 * time.Second)
+	if !validID(r.ReqID) || !validID(r.TaskID) || !time.Now().Before(until) ||
+		event.BotID != "" && event.BotID != c.cfg.botID || len(userIDs) > 0 && event.ChatType != GroupChat {
+		r.Err = ErrInvalidArgument
+		return r
 	}
-	_, err = url.QueryUnescape(u.RawQuery)
-	return err == nil
-}
-
-func (a CardAction) valid() bool {
-	switch a.Type {
-	case 0:
-		return a.URL == "" && a.AppID == "" && a.PagePath == ""
-	case 1:
-		return ValidCardURL(a.URL) && a.AppID == "" && a.PagePath == ""
-	case 2:
-		return a.URL == "" && validCardText(a.AppID) && utf8.ValidString(a.PagePath)
-	default:
-		return false
-	}
-}
-
-func (row CardHorizontalContent) valid() bool {
-	if !validCardText(row.KeyName) || !utf8.ValidString(row.Value) {
-		return false
-	}
-	switch row.Type {
-	case 0:
-		return row.URL == "" && row.UserID == ""
-	case 1:
-		return ValidCardURL(row.URL) && row.UserID == ""
-	case 3:
-		return row.URL == "" && validCardText(row.UserID)
-	default:
-		return false
-	}
-}
-
-func (jump CardJumpAction) valid() bool {
-	if !validCardText(jump.Title) {
-		return false
-	}
-	if jump.Type == 3 {
-		return validCardText(jump.Question) && len(jump.Question) <= 200 &&
-			jump.URL == "" && jump.AppID == "" && jump.PagePath == ""
-	}
-	action := CardAction{Type: jump.Type, URL: jump.URL, AppID: jump.AppID, PagePath: jump.PagePath}
-	return jump.Question == "" && action.valid()
-}
-
-var cardTaskID = regexp.MustCompile(`^[a-zA-Z0-9_@-]{1,128}$`)
-
-func validateNotice(source *CardSource, rows []CardHorizontalContent, jumps []CardJumpAction, action CardAction, taskID string) error {
-	if source != nil {
-		if source.DescColor < 0 || source.DescColor > 3 || !utf8.ValidString(source.Desc) ||
-			(source.IconURL != "" && !ValidCardURL(source.IconURL)) {
-			return errors.New("wecombot: invalid card source")
+	for _, user := range userIDs {
+		if !ValidChatID(user) {
+			r.Err = ErrInvalidArgument
+			return r
 		}
 	}
-	if !action.valid() {
-		return errors.New("wecombot: invalid card_action")
+	if r.Err = c.checkRequest(ctx, r.ReqID); r.Err != nil {
+		return r
 	}
-	if taskID != "" && !cardTaskID.MatchString(taskID) {
-		return errors.New("wecombot: invalid card task_id")
+	p, err := card.Prepare(v)
+	if err != nil {
+		r.Err = fmt.Errorf("%w: %w", ErrInvalidArgument, err)
+		return r
 	}
-	if len(rows) > 6 {
-		return errors.New("wecombot: horizontal_content_list exceeds 6 rows")
+	body := map[string]any{"response_type": "update_template_card", "template_card": p.Render(r.TaskID)}
+	if len(userIDs) > 0 {
+		body["userids"] = userIDs
 	}
-	for i, row := range rows {
-		if !row.valid() {
-			return fmt.Errorf("wecombot: invalid horizontal_content_list[%d]", i)
-		}
-	}
-	if len(jumps) > 3 {
-		return errors.New("wecombot: jump_list exceeds 3 entries")
-	}
-	for i, jump := range jumps {
-		if !jump.valid() {
-			return fmt.Errorf("wecombot: invalid jump_list[%d]", i)
-		}
-	}
-	return nil
-}
-
-const (
-	choiceType     = "vote_interaction"
-	choiceQuestion = "pts_choice"
-	choiceSubmit   = "pts_view"
-)
-
-// ChoiceCard uses one-based option IDs so numeric replies select the same item.
-type ChoiceCard struct {
-	Title, Description string
-	Labels             []string
-}
-
-type cardButton struct {
-	Text string `json:"text"`
-	Key  string `json:"key"`
-}
-
-type choiceOption struct {
-	ID   string `json:"id"`
-	Text string `json:"text"`
-}
-
-type choiceBox struct {
-	Question string         `json:"question_key"`
-	Mode     int            `json:"mode"`
-	Options  []choiceOption `json:"option_list"`
-}
-
-type choiceMessage struct {
-	Type     string      `json:"card_type"`
-	TaskID   string      `json:"task_id"`
-	Title    CardTitle   `json:"main_title"`
-	Checkbox *choiceBox  `json:"checkbox,omitempty"`
-	Submit   *cardButton `json:"submit_button,omitempty"`
-}
-
-func (choices ChoiceCard) Valid() bool {
-	if !validCardText(choices.Title) || !utf8.ValidString(choices.Description) || len(choices.Labels) < 1 || len(choices.Labels) > 20 {
-		return false
-	}
-	for _, label := range choices.Labels {
-		if !validCardText(label) {
-			return false
-		}
-	}
-	return true
-}
-
-func (choices ChoiceCard) message(taskID string) choiceMessage {
-	card := choiceMessage{
-		Type: choiceType, TaskID: taskID, Title: CardTitle{Title: choices.Title, Desc: choices.Description},
-		Checkbox: &choiceBox{Question: choiceQuestion, Mode: 0},
-		Submit:   &cardButton{Text: "查看详情", Key: choiceSubmit},
-	}
-	for i, label := range choices.Labels {
-		key := strconv.Itoa(i + 1)
-		card.Checkbox.Options = append(card.Checkbox.Options, choiceOption{ID: key, Text: key + ". " + label})
-	}
-	return card
-}
-
-// JSON returns the exact card payload used in a choice reply.
-func (choices ChoiceCard) JSON(taskID string) ([]byte, error) {
-	return json.Marshal(choices.message(taskID))
-}
-
-func (c *Client) ReplyChoices(ctx context.Context, reqID, taskID string, choices ChoiceCard) error {
-	if reqID == "" || taskID == "" || !choices.Valid() {
-		return errors.New("wecombot: invalid choice card")
-	}
-	return c.request(ctx, "aibot_respond_msg", reqID, map[string]any{"msgtype": "template_card", "template_card": choices.message(taskID)})
-}
-
-// UpdateChoice replaces the card only for the user who clicked it.
-func (c *Client) UpdateChoice(ctx context.Context, cb Callback, title, description string) error {
-	if cb.ReqID == "" || cb.TaskID == "" || !ValidChatID(cb.UserID) || title == "" {
-		return errors.New("wecombot: invalid choice update")
-	}
-	card := choiceMessage{Type: textNoticeType, TaskID: cb.TaskID, Title: CardTitle{Title: title, Desc: description}}
-	return c.request(ctx, "aibot_respond_update_msg", cb.ReqID, map[string]any{
-		"response_type": "update_template_card", "userids": []string{cb.UserID}, "template_card": card,
-	})
+	r.Err = c.dispatch(ctx, request{cmd: cmdUpdate, id: r.ReqID, body: body, reusable: true, until: until, expired: ErrInvalidArgument}, false).err
+	return r
 }

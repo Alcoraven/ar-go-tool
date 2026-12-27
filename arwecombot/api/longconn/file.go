@@ -2,198 +2,145 @@ package longconn
 
 import (
 	"context"
-	"crypto/md5"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
-	"os"
-	"path/filepath"
-	"strings"
-	"time"
-	"unicode"
-	"unicode/utf8"
+
+	"github.com/alcoraven/ar-go-tool/arwecombot/api/longconn/internal/media"
 )
 
-const (
-	fileChunkSize = 512 * 1024
-	maxFileSize   = 20 * 1024 * 1024
-	uploadTimeout = 120 * time.Second
-)
-
-var errFileChanged = errors.New("wecombot: source file changed during upload")
-
-func sameSource(before, after os.FileInfo) bool {
-	return os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
+// File 仅描述素材来源。实际调用时才访问文件或检查 MediaID。
+type File struct {
+	path, name, id string
+	local          bool
 }
 
-func uploadName(path, name string) (string, error) {
-	if name == "" {
-		name = filepath.Base(path)
-	} else if filepath.Ext(name) == "" && strings.TrimSpace(name) != "" {
-		name += filepath.Ext(path)
-	}
-	if !utf8.ValidString(name) || strings.TrimSpace(name) == "" || name == "." || name == ".." ||
-		strings.ContainsAny(name, "/\\") || strings.IndexFunc(name, unicode.IsControl) >= 0 {
-		return "", errors.New("wecombot: invalid upload name")
-	}
-	return name, nil
-}
+func LocalFile(path, name string) File { return File{path: path, name: name, local: true} }
+func UploadedFile(mediaID string) File { return File{id: mediaID} }
+func ValidMediaID(id string) bool      { return media.ValidID(id) }
 
-// PTS includes the whole-file MD5 in the initialization request. Keep one
-// digest per chunk to detect same-size edits before sending the changed bytes.
-func (c *Client) fileChecksums(ctx context.Context, file *os.File, size int64, buf []byte) (string, [][md5.Size]byte, error) {
-	checks := make([][md5.Size]byte, (size+fileChunkSize-1)/fileChunkSize)
-	hash := md5.New()
-	for i := range checks {
-		if err := c.checkUpload(ctx); err != nil {
-			return "", nil, err
-		}
-		block := buf[:min(size-int64(i)*fileChunkSize, fileChunkSize)]
-		if _, err := io.ReadFull(file, block); err != nil {
-			return "", nil, err
-		}
-		hash.Write(block)
-		checks[i] = md5.Sum(block)
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", nil, err
-	}
-	return hex.EncodeToString(hash.Sum(nil)), checks, nil
-}
-
-// UploadFile uploads one local file on this subscription. Waiting for another
-// upload consumes the same deadline as reading the file and awaiting ACKs.
-func (c *Client) UploadFile(ctx context.Context, filePath, fileName string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, uploadTimeout)
-	defer cancel()
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-c.ctx.Done():
-		return "", c.closedError()
-	case c.uploadGate <- struct{}{}:
-		defer func() { <-c.uploadGate }()
-	}
-
-	if err := c.checkUpload(ctx); err != nil {
-		return "", err
-	}
-	name, err := uploadName(filePath, fileName)
-	if err != nil {
-		return "", err
-	}
-	// Opening a pipe may block indefinitely even before the first read.
-	source, err := os.Stat(filePath)
-	if err != nil {
-		return "", err
-	}
-	size := source.Size()
-	if !source.Mode().IsRegular() || size < 1 || size > maxFileSize {
-		return "", errors.New("wecombot: expected a nonempty regular file of at most 20 MiB")
-	}
-	file, err := os.Open(filePath)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !sameSource(source, info) {
-		return "", errFileChanged
-	}
-
-	buf := make([]byte, min(size, fileChunkSize))
-	digest, checks, err := c.fileChecksums(ctx, file, size, buf)
-	if err != nil {
-		return "", err
-	}
-	check := func() error {
-		if err := c.checkUpload(ctx); err != nil {
-			return err
-		}
-		current, err := os.Stat(filePath)
-		if err != nil {
-			return err
-		}
-		if !sameSource(info, current) {
-			return errFileChanged
-		}
-		return nil
-	}
-	if err := check(); err != nil {
-		return "", err
-	}
-	body, err := c.requestWithBody(ctx, "aibot_upload_media_init", newID(), map[string]any{
-		"type": "file", "filename": name, "total_size": size, "total_chunks": len(checks), "md5": digest,
-	})
-	if err != nil {
-		return "", err
-	}
-	var init struct {
-		UploadID string `json:"upload_id"`
-	}
-	if json.Unmarshal(body, &init) != nil || !ValidMediaID(init.UploadID) {
-		return "", errors.New("wecombot: missing upload_id in initialization ACK")
-	}
-
-	for i, sum := range checks {
-		if err := check(); err != nil {
-			return "", err
-		}
-		block := buf[:min(size-int64(i)*fileChunkSize, fileChunkSize)]
-		if _, err := io.ReadFull(file, block); err != nil {
-			return "", err
-		}
-		if md5.Sum(block) != sum {
-			return "", errFileChanged
-		}
-		// encoding/json base64-encodes exactly the bytes in the slice.
-		if err := c.request(ctx, "aibot_upload_media_chunk", newID(), map[string]any{
-			"upload_id": init.UploadID, "chunk_index": i, "base64_data": block,
-		}); err != nil {
-			return "", err
-		}
-	}
-	if err := check(); err != nil {
-		return "", err
-	}
-	body, err = c.requestWithBody(ctx, "aibot_upload_media_finish", newID(), map[string]string{"upload_id": init.UploadID})
-	if err != nil {
-		return "", err
-	}
-	var finish struct {
-		MediaID string `json:"media_id"`
-	}
-	if json.Unmarshal(body, &finish) != nil || !ValidMediaID(finish.MediaID) {
-		return "", errors.New("wecombot: missing media_id in completion ACK")
-	}
-	return finish.MediaID, nil
-}
-
-func (c *Client) checkUpload(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
+// DownloadFile 独立于 Client。调用方负责授权、保存位置和 Context 超时。
+// 仅在文件完整解密后发布，目标文件系统需支持同目录硬链接。
+func DownloadFile(ctx context.Context, url, aesKey, savePath string) error {
+	err := media.Download(ctx, url, aesKey, savePath)
+	switch {
+	case errors.Is(err, media.ErrInvalid):
+		return errors.Join(ErrInvalidArgument, err)
+	case errors.Is(err, media.ErrExists):
+		return ErrFileExists
+	default:
 		return err
 	}
-	if c.Err() != nil {
-		return c.closedError()
-	}
-	return nil
 }
 
-// ValidMediaID checks an opaque ID without normalizing its contents.
-func ValidMediaID(id string) bool {
-	return strings.TrimSpace(id) != "" && utf8.ValidString(id) && !strings.ContainsRune(id, utf8.RuneError)
+// UploadFile 上传普通文件，排队、摘要、分片和合并共用一次超时。
+func (c *Client) UploadFile(ctx context.Context, filePath, fileName string) (string, error) {
+	return c.prepareFile(ctx, LocalFile(filePath, fileName), nil)
 }
 
-// SendFile pushes an existing media ID to a single chat, without any local I/O.
-func (c *Client) SendFile(ctx context.Context, kind ChatType, id, mediaID string) error {
-	if (kind != SingleChat && kind != GroupChat) || !ValidChatID(id) || !ValidMediaID(mediaID) {
-		return errors.New("wecombot: invalid file push")
+// 独立上传没有发送目标。回复和批量发送在取得上传名额后复核，写入消息时才扣额。
+func (c *Client) prepareFile(ctx context.Context, f File, results []SendResult) (string, error) {
+	if !f.local {
+		if !ValidMediaID(f.id) {
+			return "", ErrInvalidArgument
+		}
+		return f.id, nil
 	}
-	return c.request(ctx, "aibot_send_msg", newID(), map[string]any{
-		"chat_type": kind, "chatid": id, "msgtype": "file", "file": map[string]string{"media_id": mediaID},
+	if f.path == "" {
+		return "", ErrInvalidArgument
+	}
+	if err := c.checkRequest(ctx, ""); err != nil {
+		return "", err
+	}
+	op, cancel := context.WithTimeout(ctx, c.cfg.uploadTimeout)
+	defer cancel()
+	select {
+	case <-op.Done():
+		return "", op.Err()
+	case <-c.stopping:
+		return "", ErrClosed
+	case c.upload <- struct{}{}:
+		defer func() { <-c.upload }()
+	}
+	if err := c.checkRequest(op, ""); err != nil {
+		return "", err
+	}
+	if results != nil && !c.recheckFileTargets(results) {
+		return "", ErrRateLimited
+	}
+	id, err := media.Upload(op, f.path, f.name, func(ctx context.Context, cmd string, body any) (json.RawMessage, error) {
+		out := c.dispatch(ctx, request{cmd: cmd, id: newID(), body: body}, false)
+		return out.body, out.err
 	})
+	if errors.Is(err, media.ErrInvalid) {
+		return "", errors.Join(ErrInvalidArgument, err)
+	}
+	return id, err
+}
+
+func (c *Client) recheckFileTargets(results []SendResult) bool {
+	eligible := false
+	for i := range results {
+		r := &results[i]
+		if r.Err != nil {
+			continue
+		}
+		if c.limited(r.Target) {
+			r.Err = ErrRateLimited
+		} else {
+			eligible = true
+		}
+	}
+	return eligible
+}
+
+func fileBody(id string) map[string]any {
+	return map[string]any{"msgtype": "file", "file": map[string]string{"media_id": id}}
+}
+
+// SendFile 的本地文件整批上传一次，复用已有 MediaID 时不执行上传。
+// 即使全部目标受限，公共文件校验失败也返回方法级错误和 nil 结果。
+func (c *Client) SendFile(ctx context.Context, targets []ChatTarget, file File) ([]SendResult, error) {
+	if file.local && file.path == "" || !file.local && !ValidMediaID(file.id) {
+		return nil, ErrInvalidArgument
+	}
+	results, eligible, err := c.planBatch(ctx, targets)
+	if err != nil {
+		return nil, err
+	}
+	if eligible {
+		id, err := c.prepareFile(ctx, file, results)
+		if err == nil {
+			return c.sendBatch(ctx, results, func() (map[string]any, string) { return fileBody(id), "" })
+		}
+		if err != ErrRateLimited {
+			return nil, err
+		}
+	}
+	// 初检或排队后发现无可发目标时，只校验共用文件，不读内容、不上传。
+	if file.local {
+		err := media.ValidateSource(file.path, file.name)
+		if errors.Is(err, media.ErrInvalid) {
+			return nil, errors.Join(ErrInvalidArgument, err)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return results, nil
+}
+
+// ReplyFile 上传阶段不占用原消息 ReqID。
+func (c *Client) ReplyFile(ctx context.Context, msg Message, file File) SendResult {
+	r, until := c.prepareReply(ctx, msg)
+	if r.Err != nil {
+		return r
+	}
+	op, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	id, err := c.prepareFile(op, file, []SendResult{r})
+	if err != nil {
+		r.Err = err
+		return r
+	}
+	return c.reply(ctx, r, until, fileBody(id))
 }

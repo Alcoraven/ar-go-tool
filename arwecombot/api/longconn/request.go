@@ -4,231 +4,262 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"slices"
-	"strconv"
-	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
-	"unicode/utf8"
+
+	"github.com/gorilla/websocket"
 )
 
-var counter atomic.Uint64
-
-// ErrUnconfirmed means the write started but no matching ACK is available.
-// An automatic retry could deliver the same message twice.
-var ErrUnconfirmed = errors.New("wecombot: delivery unconfirmed")
-
-// ErrACKTimeout marks a request whose original connection was still live
-// when its ACK deadline elapsed. A later disconnect cannot reclassify it.
-var ErrACKTimeout = errors.New("wecombot: ACK timeout")
-
-type writeGuardKey struct{}
-
-// WithWriteGuard runs a short check after acquiring the socket writer.
-// It can reject a stale push without shortening the subsequent ACK wait.
-func WithWriteGuard(ctx context.Context, check func() error) context.Context {
-	return WithWritePermit(ctx, func() (func(), error) { return nil, check() })
+// session 只服务一条物理连接。旧 reader 永远只能访问本连接的等待表。
+type session struct {
+	id      uint64
+	ws      socket
+	cfg     config
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+	write   chan struct{}
+	mu      sync.Mutex
+	pending map[string]*attempt
+	workers sync.WaitGroup
 }
 
-// WithWritePermit acquires a permit just before writing and releases it
-// when the frame write ends, before waiting for the ACK.
-func WithWritePermit(ctx context.Context, acquire func() (func(), error)) context.Context {
-	return context.WithValue(ctx, writeGuardKey{}, acquire)
+func newSession(id uint64, ws socket, cfg config) *session {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	return &session{
+		id: id, ws: ws, cfg: cfg, ctx: ctx, cancel: cancel,
+		write: make(chan struct{}, 1), pending: make(map[string]*attempt),
+	}
 }
 
-type ChatType uint32
-
-const (
-	SingleChat ChatType = 1
-	GroupChat  ChatType = 2
-)
-
-func newID() string {
-	return "pts_" + strconv.FormatInt(time.Now().UnixNano(), 36) + "_" + strconv.FormatUint(counter.Add(1), 36)
+type request struct {
+	cmd, id    string
+	body       any
+	reusable   bool
+	ackTimeout time.Duration
+	queueCtx   context.Context
+	until      time.Time
+	expired    error
+	charge     *ChatTarget
+	// 只允许包内短操作。开始写入前检查限流，流状态在释放 ReqID 之前同步。
+	begin   func() error
+	observe func(outcome)
 }
 
-// IDs are opaque. In particular, never trim or case-fold the ID sent to WeCom.
-func ValidChatID(id string) bool {
-	return strings.TrimSpace(id) != "" && utf8.ValidString(id) && !strings.ContainsRune(id, utf8.RuneError)
+type outcome struct {
+	body    json.RawMessage
+	err     error
+	pending bool
+	// 仅写前的实际传输准备失败才消耗重试次数。纯排队换连接不算一次尝试。
+	prewriteFailed bool
 }
 
-func invalidSubscription(code int) bool { return code == 846601 || code == 853000 || code == 846609 }
-
-type ackResult struct {
-	Code int
-	Body json.RawMessage
+// done 同时唤醒应答等待者和同一 ReqID 的排队者。未确认时保留条目直至迟到 ACK 或断线。
+type attempt struct {
+	done     chan struct{}
+	writing  bool
+	reusable bool
+	observe  func(outcome)
+	result   outcome
 }
 
-func (c *Client) request(ctx context.Context, cmd, id string, body any) error {
-	_, err := c.requestWithBody(ctx, cmd, id, body)
-	return err
-}
-
-func (c *Client) requestWithBody(ctx context.Context, cmd, id string, body any) (json.RawMessage, error) {
-	stepDeadline := time.Now().Add(ackTimeout)
-	ctx, cancel := context.WithDeadline(ctx, stepDeadline)
-	defer cancel()
-	f := frame{Cmd: cmd, Headers: headers{ReqID: id}}
-	if body != nil {
-		data, err := json.Marshal(body)
-		if err != nil {
+func (s *session) reserve(ctx context.Context, r request) (*attempt, error) {
+	for {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		f.Body = data
-	}
-	ack := make(chan ackResult, 1)
-	c.mu.Lock()
-	if c.retiring.Load() {
-		c.mu.Unlock()
-		return nil, c.closedError()
-	}
-	_, used := c.replies[id]
-	if _, exists := c.pending[id]; exists || used || slices.Contains(c.timedOut[:], id) {
-		c.mu.Unlock()
-		return nil, errors.New("wecombot: duplicate request ID")
-	}
-	if strings.HasPrefix(cmd, "aibot_respond_") {
-		now := time.Now()
-		if !now.Before(c.nextPrune) {
-			for key, expires := range c.replies {
-				if !now.Before(expires) {
-					delete(c.replies, key)
-				}
-			}
-			c.nextPrune = now.Add(time.Hour)
+		s.mu.Lock()
+		if err := s.offline(); err != nil {
+			s.mu.Unlock()
+			return nil, err
 		}
-		c.replies[id] = now.Add(24 * time.Hour)
-	}
-	c.pending[id] = ack
-	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		delete(c.pending, id)
-		drained := c.retiring.Load() && len(c.pending) == 0
-		c.mu.Unlock()
-		if drained {
-			c.stop(&APIError{Code: 846609})
+		prev := s.pending[r.id]
+		if prev == nil {
+			a := &attempt{done: make(chan struct{}), reusable: r.reusable, observe: r.observe}
+			s.pending[r.id] = a
+			s.mu.Unlock()
+			return a, nil
 		}
-	}()
-	if err := c.startWrite(ctx, f, stepDeadline); err != nil {
-		if !errors.Is(err, ErrUnconfirmed) {
-			c.mu.Lock()
-			delete(c.replies, id)
-			c.mu.Unlock()
+		if prev.result.pending {
+			s.mu.Unlock()
+			return nil, ErrRequestPending
 		}
-		return nil, err
-	}
-	var result ackResult
-	var interrupted error
-	select {
-	case result = <-ack:
-	case <-ctx.Done():
-		interrupted = ctx.Err()
-	case <-c.ctx.Done():
-		interrupted = c.closedError()
-	}
-	if interrupted != nil {
-		c.mu.Lock()
-		disconnected := c.ctx.Err() != nil
-		if !disconnected && c.pending[id] != nil && errors.Is(interrupted, context.DeadlineExceeded) {
-			c.timedOut[c.nextTimeout] = id
-			c.nextTimeout = (c.nextTimeout + 1) % len(c.timedOut)
-		}
-		c.pending[id] = nil // retain the reservation until the deferred cleanup
-		c.mu.Unlock()
-		// Prefer an ACK already received, including rejection immediately
-		// followed by EOF. A later ACK cannot be attributed to a new send.
+		s.mu.Unlock()
 		select {
-		case result = <-ack:
-		default:
-			if disconnected {
-				interrupted = c.closedError()
-			} else if errors.Is(interrupted, context.DeadlineExceeded) {
-				interrupted = errors.Join(ErrACKTimeout, interrupted)
-			}
-			return nil, fmt.Errorf("%w: %w", ErrUnconfirmed, interrupted)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-prev.done:
 		}
 	}
-	if result.Code != 0 {
-		api := &APIError{Code: result.Code}
-		if invalidSubscription(result.Code) {
-			c.stop(api)
+}
+
+func (s *session) isPending(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.pending[id]
+	return a != nil && a.result.pending
+}
+
+func (s *session) offline() error {
+	if err := context.Cause(s.ctx); err != nil {
+		if errors.Is(err, ErrClosed) || errors.Is(err, ErrReplaced) {
+			return err
 		}
-		return nil, api
+		// 不能把其他请求导致断线的 APIError 误报为当前调用的应答。
+		return errDisconnected
 	}
-	return result.Body, nil
-}
-
-// An APIError that stopped the connection (e.g. a rejected ping) belongs to
-// that request alone. The supervisor can still inspect the original Err().
-func (c *Client) closedError() error {
-	if errors.Is(c.Err(), ErrReplaced) {
-		return ErrReplaced
-	}
-	return ErrClosed
-}
-
-func (c *Client) startWrite(ctx context.Context, f frame, stepDeadline time.Time) error {
-	select {
-	case c.writeGate <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.ctx.Done():
-		return c.closedError()
-	}
-	if !strings.HasPrefix(f.Cmd, "aibot_upload_media_") {
-		deadline, _ := ctx.Deadline()
-		return c.writeFrame(ctx, f, deadline)
-	}
-
-	// A partial WebSocket frame cannot be abandoned without losing other
-	// requests on the connection. Only the writer owns the gate until the
-	// frame drains or the original step deadline expires. f.Body is already
-	// marshaled and independent of the caller's file and reusable buffer.
-	written := make(chan error, 1)
-	go func() { written <- c.writeFrame(ctx, f, stepDeadline) }()
-	select {
-	case err := <-written:
-		return err
-	case <-ctx.Done():
-	case <-c.ctx.Done():
-	}
-	// Let the usual ACK path resolve cancellation against an ACK already
-	// received, and remember timed-out request IDs for late 846609 replies.
 	return nil
 }
 
-func (c *Client) writeFrame(ctx context.Context, f frame, deadline time.Time) error {
-	defer func() { <-c.writeGate }()
+var errDisconnected = errors.New("longconn: connection lost")
+
+// resolveLocked 只交付一次调用结果。迟到应答可以更新流，但不能覆盖已返回的结果。
+func (s *session) resolveLocked(id string, a *attempt, o outcome) {
+	if a.writing && a.observe != nil {
+		a.observe(o)
+	}
+	if !o.pending {
+		delete(s.pending, id)
+	}
+	if !a.result.pending {
+		a.result = o
+		close(a.done)
+	}
+}
+
+func (s *session) accept(f frame) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := f.Headers.ReqID
+	if a := s.pending[id]; a != nil && a.writing {
+		s.resolveLocked(id, a, outcome{body: f.Body, err: f.apiError()})
+	}
+}
+
+func (s *session) stop(cause error) {
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.cancel(cause)
+	offline := s.offline()
+	// 连接保留完整原因。心跳的超时或拒绝不属于其他请求，传输错误仍保留原因。
+	var api *APIError
+	if cause == nil || errors.Is(cause, errHeartbeatFailed) || errors.As(cause, &api) {
+		cause = offline
+	}
+	unconfirmed := errors.Join(ErrUnconfirmed, cause)
+	for id, a := range s.pending {
+		err := offline
+		if a.writing {
+			err = unconfirmed
+		}
+		s.resolveLocked(id, a, outcome{err: err})
+	}
+	s.mu.Unlock()
+	_ = s.ws.Close()
+}
+
+// interrupt 与 accept、stop 以相同锁决定归属。已经确认的结果优先。
+func (s *session) interrupt(id string, a *attempt, err error) outcome {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending[id] == a && !a.result.pending {
+		if a.writing {
+			err = errors.Join(ErrUnconfirmed, err)
+		}
+		s.resolveLocked(id, a, outcome{err: err, pending: a.writing && a.reusable})
+	}
+	return a.result
+}
+
+func (s *session) start(ctx context.Context, r request, a *attempt) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.offline(); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if c.Err() != nil {
-		return c.closedError()
-	}
-	if err := c.conn.SetWriteDeadline(deadline); err != nil {
-		c.stop(errors.New("wecombot: set write deadline failed"))
-		return c.closedError()
-	}
-	if acquire, ok := ctx.Value(writeGuardKey{}).(func() (func(), error)); ok {
-		release, err := acquire()
-		if release != nil {
-			defer release()
-		}
-		if err != nil {
+	if r.begin != nil {
+		if err := r.begin(); err != nil {
 			return err
 		}
 	}
-	if c.Err() != nil {
-		return c.closedError()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := c.conn.WriteJSON(f); err != nil {
-		c.stop(errors.New("wecombot: write failed"))
-		return fmt.Errorf("%w: %w", ErrUnconfirmed, c.closedError())
-	}
+	a.writing = true
 	return nil
+}
+
+func (s *session) send(ctx context.Context, r request) outcome {
+	data, err := encode(r.cmd, r.id, r.body)
+	if err != nil {
+		return outcome{err: err}
+	}
+	wait := r.queueCtx
+	if wait == nil {
+		wait = ctx
+	}
+	a, err := s.reserve(wait, r)
+	if err != nil {
+		return outcome{err: err}
+	}
+	select {
+	case <-wait.Done():
+		return s.interrupt(r.id, a, wait.Err())
+	case <-a.done:
+		return a.result
+	case s.write <- struct{}{}:
+	}
+	if err = wait.Err(); err == nil {
+		err = s.offline()
+	}
+	if err == nil {
+		deadline := time.Now().Add(s.cfg.writeTimeout)
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+		if err = s.ws.SetWriteDeadline(deadline); err != nil {
+			s.stop(err)
+			<-s.write
+			out := s.interrupt(r.id, a, err)
+			out.prewriteFailed = true
+			return out
+		}
+	}
+	if err == nil {
+		err = s.start(wait, r, a)
+	}
+	if err != nil {
+		<-s.write
+		return s.interrupt(r.id, a, err)
+	}
+	err = s.ws.WriteMessage(websocket.TextMessage, data)
+	written := time.Now()
+	if err != nil {
+		// 部分帧可能已上网，不能让后续写者继续使用此连接。
+		s.stop(err)
+	}
+	<-s.write
+	if err != nil {
+		out := a.result
+		if errors.Is(out.err, ErrUnconfirmed) {
+			out.err = errors.Join(out.err, err, ctx.Err())
+		}
+		return out
+	}
+	timeout := r.ackTimeout
+	if timeout == 0 {
+		timeout = s.cfg.ackTimeout
+	}
+	timer := time.NewTimer(time.Until(written.Add(timeout)))
+	defer timer.Stop()
+	select {
+	case <-a.done:
+		return a.result
+	case <-ctx.Done():
+		return s.interrupt(r.id, a, ctx.Err())
+	case <-timer.C:
+		return s.interrupt(r.id, a, ErrACKTimeout)
+	}
 }
